@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
@@ -51,15 +52,18 @@ def _find_ffprobe() -> Optional[str]:
 
 
 class AudioService:
+    _DURATION_CACHE_MAX = 2048
+
     def __init__(self, asset_service: AssetService, config, output_dir: Path):
         self.assets = asset_service
         self.config = config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.executor = ThreadPoolExecutor(max_workers=4)
+        # 懒创建线程池（max_workers=2），避免空闲时常驻 4 条工作线程
+        self._executor: Optional[ThreadPoolExecutor] = None
         self.ffmpeg = _find_ffmpeg()
         self.ffprobe = _find_ffprobe()
-        self._duration_cache: dict[str, float] = {}
+        self._duration_cache: OrderedDict[str, float] = OrderedDict()
         if PYDUB_AVAILABLE and AudioSegment is not None and self.ffmpeg:
             # 让 pydub 回退路径也能使用 imageio-ffmpeg 自带的二进制。
             try:
@@ -74,12 +78,22 @@ class AudioService:
                 "请安装 ffmpeg 或 pip install imageio-ffmpeg。"
             )
 
+    @property
+    def executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="on-games-audio",
+            )
+        return self._executor
+
     # ---------- 音频时长 ----------
 
     def _probe_duration_sync(self, path: Path) -> float:
         key = str(path)
         cached = self._duration_cache.get(key)
         if cached:
+            self._duration_cache.move_to_end(key)
             return cached
 
         duration = 0.0
@@ -131,6 +145,9 @@ class AudioService:
 
         if duration > 0:
             self._duration_cache[key] = duration
+            self._duration_cache.move_to_end(key)
+            while len(self._duration_cache) > self._DURATION_CACHE_MAX:
+                self._duration_cache.popitem(last=False)
         return duration
 
     # ---------- 截取 ----------
@@ -296,4 +313,7 @@ class AudioService:
             pass
 
     async def terminate(self) -> None:
-        self.executor.shutdown(wait=False)
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+        self._duration_cache.clear()

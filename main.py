@@ -248,6 +248,7 @@ class OnGamesPlugin(Star):  # type: ignore
             update_interval_hours=int(config.get("update_interval_hours", 24) or 24),
             request_timeout=int(config.get("request_timeout", 90) or 90),
             retries=int(config.get("download_retries", 3) or 3),
+            shared_cache_dir=config.get("shared_masterdata_dir"),
         )
         self.master_data.on_updated = self._on_master_updated
 
@@ -332,12 +333,24 @@ class OnGamesPlugin(Star):  # type: ignore
 
     async def _initialize(self) -> None:
         try:
+            if self._stopping:
+                return
             await self.http.start()
-            await asyncio.to_thread(self.db.init_db)
+            if self._stopping:
+                return
+            # SQLite 建表 DDL 极轻量（<1ms），直接同步执行避免在热重载时通过
+            # asyncio.to_thread 向默认线程池提交不可取消的建表任务导致线程泄漏。
+            self.db.init_db()
+            if self._stopping:
+                return
             await self.master_data.start()
             self._rebuild_indexes()
 
-            if self._data_ready and bool(self.config.get("prefetch_assets", True)):
+            if (
+                not self._stopping
+                and self._data_ready
+                and bool(self.config.get("prefetch_assets", False))
+            ):
                 keys: list[str] = []
                 keys.extend(
                     s["jacket_key"] for s in self.songs if s.get("jacket_key")
@@ -381,10 +394,24 @@ class OnGamesPlugin(Star):  # type: ignore
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
+        self._init_task = None
+        self._cleanup_task = None
+        self.active_sessions.clear()
         self.session_locks.clear()
+        self.game_sessions.clear()
+        self.last_game_end_time.clear()
+        self.songs.clear()
+        self.cards.clear()
+        self.characters.clear()
+        self._character_alias_map.clear()
+        self._character_extra_aliases.clear()
+        self._song_exact_map.clear()
+        self._song_search_names.clear()
+        self._data_ready = False
 
         await self.master_data.terminate()
         await self.audio.terminate()
+        self.images.clear_fonts()
         await self.assets.close()
         await self.http.close()
 
@@ -1158,7 +1185,7 @@ class OnGamesPlugin(Star):  # type: ignore
                                 await asyncio.sleep(reward_valid_time)
                                 controller.stop()
 
-                            asyncio.create_task(stop_after_delay())
+                            self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
                             controller.stop()
                     elif (
@@ -1407,7 +1434,7 @@ class OnGamesPlugin(Star):  # type: ignore
                                 await asyncio.sleep(reward_valid_time)
                                 controller.stop()
 
-                            asyncio.create_task(stop_after_delay())
+                            self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
                             controller.stop()
                     elif (
@@ -1652,7 +1679,7 @@ class OnGamesPlugin(Star):  # type: ignore
                                 await asyncio.sleep(reward_valid_time)
                                 controller.stop()
 
-                            asyncio.create_task(stop_after_delay())
+                            self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
                             controller.stop()
                     elif (

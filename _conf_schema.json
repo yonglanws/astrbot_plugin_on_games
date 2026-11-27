@@ -5,6 +5,12 @@
     "default": 24,
     "hint": "每隔多少小时检查一次 MoeNotes master 数据。版本未变化时不会重复下载大文件。"
   },
+  "shared_masterdata_dir": {
+    "description": "共享本地 MasterData 缓存目录（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "可选：配置共享的本地 masterdata 目录路径（含 hk-tw-mo 子目录），减少多插件重复下载与解析。"
+  },
   "request_timeout": {
     "description": "网络请求超时（秒）",
     "type": "int",
@@ -45,8 +51,8 @@
   "prefetch_assets": {
     "description": "启动后后台预热资源",
     "type": "bool",
-    "default": true,
-    "hint": "启动后以低并发提前缓存全部曲绘和完整卡面（约 250MB），可显著减少玩家开局等待。"
+    "default": false,
+    "hint": "默认关闭以避免启动风暴；手动开启后将以低并发提前缓存曲绘和完整卡面（约 250MB）。"
   },
   "prefetch_concurrency": {
     "description": "预热并发数",

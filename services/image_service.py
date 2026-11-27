@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import random
 import time
@@ -135,7 +136,9 @@ class ImageService:
         self.jacket_effects = self._build_effects(
             JACKET_DEFAULT_EFFECTS, "jacket_effects"
         )
-        self._load_fonts()
+        # 按 (font_path, size) 懒加载并去重缓存，避免启动期直接 mmap 8 份 .ttf
+        self._font_cache: OrderedDict[tuple[str, int], object] = OrderedDict()
+        self._font_cache_max = 16
 
     # ---------- 配置 ----------
 
@@ -198,30 +201,61 @@ class ImageService:
 
     # ---------- 字体 ----------
 
-    def _load_fonts(self) -> None:
+    def _get_font(self, size: int):
         font_path = self.resources_dir / "font.ttf"
-        default = ImageFont.load_default()
+        key = (str(font_path), int(size))
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            self._font_cache.move_to_end(key)
+            return cached
+        font = None
         try:
             if font_path.exists():
-                self.title_font = ImageFont.truetype(str(font_path), 48)
-                self.header_font = ImageFont.truetype(str(font_path), 28)
-                self.body_font = ImageFont.truetype(str(font_path), 26)
-                self.id_font = ImageFont.truetype(str(font_path), 16)
-                self.medal_font = ImageFont.truetype(str(font_path), 36)
-                self.option_header_font = ImageFont.truetype(str(font_path), 36)
-                self.card_title_font = ImageFont.truetype(str(font_path), 24)
-                self.card_subtitle_font = ImageFont.truetype(str(font_path), 16)
-                return
+                font = ImageFont.truetype(str(font_path), int(size))
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 字体加载失败: {exc}")
-        self.title_font = default
-        self.header_font = default
-        self.body_font = default
-        self.id_font = default
-        self.medal_font = default
-        self.option_header_font = default
-        self.card_title_font = default
-        self.card_subtitle_font = default
+        if font is None:
+            font = ImageFont.load_default()
+        self._font_cache[key] = font
+        self._font_cache.move_to_end(key)
+        while len(self._font_cache) > self._font_cache_max:
+            self._font_cache.popitem(last=False)
+        return font
+
+    def clear_fonts(self) -> None:
+        self._font_cache.clear()
+
+    @property
+    def title_font(self):
+        return self._get_font(48)
+
+    @property
+    def header_font(self):
+        return self._get_font(28)
+
+    @property
+    def body_font(self):
+        return self._get_font(26)
+
+    @property
+    def id_font(self):
+        return self._get_font(16)
+
+    @property
+    def medal_font(self):
+        return self._get_font(36)
+
+    @property
+    def option_header_font(self):
+        return self._get_font(36)
+
+    @property
+    def card_title_font(self):
+        return self._get_font(24)
+
+    @property
+    def card_subtitle_font(self):
+        return self._get_font(16)
 
     # ---------- 基础效果 ----------
 

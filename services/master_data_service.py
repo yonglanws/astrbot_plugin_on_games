@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import random
 import re
 import time
 from datetime import datetime
@@ -87,6 +89,8 @@ class MasterDataService:
         update_interval_hours: int = 24,
         request_timeout: int = 90,
         retries: int = 3,
+        shared_cache_dir: Optional[Path | str] = None,
+        startup_delay: Optional[float] = None,
     ):
         self.data_dir = Path(data_dir)
         self.root_dir = self.data_dir / "masterdata"
@@ -99,6 +103,9 @@ class MasterDataService:
         self.update_interval_hours = max(1, int(update_interval_hours))
         self.request_timeout = max(20, int(request_timeout))
         self.retries = max(1, int(retries))
+        raw_shared = str(shared_cache_dir or "").strip()
+        self.shared_cache_dir: Optional[Path] = Path(raw_shared) if raw_shared else None
+        self.startup_delay: Optional[float] = startup_delay
 
         self.meta_path = self.root_dir / "meta.json"
         self.meta: dict[str, Any] = {}
@@ -116,6 +123,7 @@ class MasterDataService:
         )
         self._fetch_lock = asyncio.Lock()
         self._update_task: Optional[asyncio.Task] = None
+        self._callback_tasks: set[asyncio.Task] = set()
         self._stopping = False
 
         # 由插件注入：题库更新后重建内存索引。
@@ -146,7 +154,18 @@ class MasterDataService:
             except (asyncio.CancelledError, Exception):
                 pass
             self._update_task = None
+        if self._callback_tasks:
+            cb_tasks = list(self._callback_tasks)
+            for t in cb_tasks:
+                t.cancel()
+            await asyncio.gather(*cb_tasks, return_exceptions=True)
+            self._callback_tasks.clear()
         await self._http.close()
+        self.songs = []
+        self.cards = []
+        self.characters = []
+        self.bands = []
+        gc.collect()
 
     # ---------- 查询 ----------
 
@@ -171,7 +190,13 @@ class MasterDataService:
     # ---------- 周期更新 ----------
 
     async def _update_loop(self) -> None:
-        # 启动后立即检查一次；之后每 30 分钟检查是否超过更新间隔。
+        # 启动错峰检查，避免与其他游戏插件同时打满网络与内存；之后每 30 分钟检查一次。
+        if self.startup_delay is not None:
+            delay = max(0.0, float(self.startup_delay))
+        else:
+            delay = random.uniform(15.0, 90.0) if self.is_ready() else random.uniform(5.0, 15.0)
+        if delay > 0:
+            await asyncio.sleep(delay)
         try:
             await self.refresh_if_stale()
         except asyncio.CancelledError:
@@ -237,23 +262,44 @@ class MasterDataService:
                     "[OurNotes] 无法获取 master 版本号，将尝试直接刷新（可能重复下载）。"
                 )
 
-            logger.info("[OurNotes] 检测到题库更新，开始下载 master 数据…")
-            raw = await self._download_all()
+            # 若配置了共享本地缓存，优先从中加载避免重复下载
+            raw: Optional[dict[str, Any]] = None
+            from_shared = False
+            if not force and self.shared_cache_dir is not None:
+                raw = await asyncio.to_thread(self._load_shared_raw)
+                from_shared = raw is not None
+
             if raw is None:
-                logger.error("[OurNotes] master 数据下载失败，继续使用本地缓存。")
-                return False
+                logger.info("[OurNotes] 检测到题库更新，开始下载 master 数据…")
+                raw = await self._download_all()
+                if raw is None:
+                    logger.error("[OurNotes] master 数据下载失败，继续使用本地缓存。")
+                    return False
 
             try:
-                songs, cards, characters, bands = self._build_derived(raw)
+                songs, cards, characters, bands = await asyncio.to_thread(
+                    self._build_derived, raw
+                )
             except Exception as exc:  # noqa: BLE001
+                raw.clear()
+                del raw
+                gc.collect()
                 logger.error(f"[OurNotes] 派生题库构建失败: {exc}", exc_info=True)
                 return False
 
             if not songs or not cards or not characters:
+                raw.clear()
+                del raw
+                gc.collect()
                 logger.error("[OurNotes] 派生题库为空，保留旧数据。")
                 return False
 
-            self._write_raw(raw)
+            if not from_shared:
+                await asyncio.to_thread(self._write_raw, raw)
+            raw.clear()
+            del raw
+            gc.collect()
+
             self._store_derived(songs, cards, characters, bands)
 
             self.version = remote_version or datetime.now().strftime("%Y%m%d")
@@ -307,6 +353,29 @@ class MasterDataService:
                 return None
         return raw
 
+    def _load_shared_raw(self) -> Optional[dict[str, Any]]:
+        if self.shared_cache_dir is None:
+            return None
+        for candidate in (self.shared_cache_dir / REGION, self.shared_cache_dir):
+            if not candidate.is_dir():
+                continue
+            raw: dict[str, Any] = {}
+            ok = True
+            for filename in MASTER_FILES:
+                path = candidate / filename
+                if not path.is_file():
+                    ok = False
+                    break
+                try:
+                    raw[filename] = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    ok = False
+                    break
+            if ok:
+                return raw
+            raw.clear()
+        return None
+
     def _rebuild_from_local_raw(self, now: float) -> bool:
         """用本地原始 master 数据按当前派生规则重建题库，不依赖网络。"""
         raw = self._load_local_raw()
@@ -317,6 +386,10 @@ class MasterDataService:
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 本地题库重建失败: {exc}", exc_info=True)
             return False
+        finally:
+            raw.clear()
+            del raw
+            gc.collect()
         if not songs or not cards or not characters:
             return False
         self._store_derived(songs, cards, characters, bands)
@@ -703,7 +776,9 @@ class MasterDataService:
         try:
             result = self.on_updated()
             if asyncio.iscoroutine(result):
-                asyncio.get_running_loop().create_task(result)
+                task = asyncio.get_running_loop().create_task(result)
+                self._callback_tasks.add(task)
+                task.add_done_callback(self._callback_tasks.discard)
         except RuntimeError:
             try:
                 result.close()  # type: ignore[union-attr]
