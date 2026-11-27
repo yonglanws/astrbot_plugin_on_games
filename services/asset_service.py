@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -49,6 +52,7 @@ class AssetService:
         )
         self._owns_http = http is None
         self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_refs: dict[str, int] = {}
         self._prefetch_task: Optional[asyncio.Task] = None
         self._stopping = False
 
@@ -97,8 +101,112 @@ class AssetService:
             except (asyncio.CancelledError, Exception):
                 pass
             self._prefetch_task = None
+        self._locks.clear()
+        self._lock_refs.clear()
         if self._owns_http:
             await self.http.close()
+
+    # ---------- 磁盘缓存读写（在工作线程中执行） ----------
+
+    @staticmethod
+    def _touch_mtime_throttled(path: Path, st_mtime: float) -> None:
+        """按天节流刷新 mtime，使 cleanup_cache 近似按 LRU 淘汰而非 FIFO。"""
+        now = time.time()
+        if now - st_mtime > 86400:
+            try:
+                os.utime(path, (now, now))
+            except OSError:
+                pass
+
+    @classmethod
+    def _read_cached_bytes_sync(cls, path: Path) -> Optional[bytes]:
+        try:
+            stat = path.stat()
+            if stat.st_size <= 0:
+                return None
+            data = path.read_bytes()
+            if not data:
+                return None
+            head = data[:64].lstrip().lower()
+            if head.startswith((b"<!doctype", b"<html")):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None
+            cls._touch_mtime_throttled(path, stat.st_mtime)
+            return data
+        except OSError:
+            return None
+
+    @classmethod
+    def _check_cached_audio_sync(cls, path: Path) -> bool:
+        try:
+            stat = path.stat()
+            if stat.st_size <= 0:
+                return False
+            with path.open("rb") as f:
+                head = f.read(64).lstrip().lower()
+            if head.startswith((b"<!doctype", b"<html")):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+            cls._touch_mtime_throttled(path, stat.st_mtime)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _write_cache_atomic_sync(path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _decode_image_sync(data: bytes) -> Image.Image:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            return image.copy()
+
+    def invalidate_cache(self, key: str) -> bool:
+        """删除损坏的缓存文件，供下次重新下载。"""
+        path = self.cache_path(key)
+        try:
+            if path.exists():
+                path.unlink(missing_ok=True)
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _acquire_key_lock(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        self._lock_refs[key] = self._lock_refs.get(key, 0) + 1
+        return lock
+
+    def _release_key_lock(self, key: str, lock: asyncio.Lock) -> None:
+        remaining = self._lock_refs.get(key, 0) - 1
+        if remaining <= 0:
+            self._lock_refs.pop(key, None)
+            if self._locks.get(key) is lock and not lock.locked():
+                self._locks.pop(key, None)
+        else:
+            self._lock_refs[key] = remaining
 
     # ---------- 下载 ----------
 
@@ -110,41 +218,36 @@ class AssetService:
         timeout: Optional[int] = None,
     ) -> Optional[bytes]:
         path = self.cache_path(key)
-        if path.exists():
-            try:
-                if path.stat().st_size > 0:
-                    return path.read_bytes()
-            except OSError:
-                pass
+        cached = await asyncio.to_thread(self._read_cached_bytes_sync, path)
+        if cached is not None:
+            return cached
 
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            # 等锁期间可能已被其它协程下载好
-            if path.exists():
+        lock = self._acquire_key_lock(key)
+        try:
+            async with lock:
+                # 等锁期间可能已被其它协程下载好
+                cached = await asyncio.to_thread(self._read_cached_bytes_sync, path)
+                if cached is not None:
+                    return cached
+
+                url = self.get_url(key)
+                data = await self.http.get_bytes(
+                    url,
+                    retries=int(self.config.get("download_retries", 3) or 3),
+                    timeout=timeout or int(self.config.get("request_timeout", 60) or 60),
+                    max_bytes=max_bytes,
+                    reject_html=True,
+                )
+                if not data:
+                    return None
+
                 try:
-                    if path.stat().st_size > 0:
-                        return path.read_bytes()
-                except OSError:
-                    pass
-
-            url = self.get_url(key)
-            data = await self.http.get_bytes(
-                url,
-                retries=int(self.config.get("download_retries", 3) or 3),
-                timeout=timeout or int(self.config.get("request_timeout", 60) or 60),
-                max_bytes=max_bytes,
-            )
-            if not data:
-                return None
-
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_bytes(data)
-                tmp.replace(path)
-            except OSError as exc:
-                logger.warning(f"[OurNotes] 写入资源缓存失败 {path}: {exc}")
-            return data
+                    await asyncio.to_thread(self._write_cache_atomic_sync, path, data)
+                except OSError as exc:
+                    logger.warning(f"[OurNotes] 写入资源缓存失败 {path}: {exc}")
+                return data
+        finally:
+            self._release_key_lock(key, lock)
 
     async def fetch_image(self, key: str, timeout: int = 30) -> Optional[Image.Image]:
         data = await self.fetch_bytes(
@@ -153,26 +256,42 @@ class AssetService:
         if not data:
             return None
         try:
-            image = Image.open(io.BytesIO(data))
-            image.load()
-            return image
+            return await asyncio.to_thread(self._decode_image_sync, data)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[OurNotes] 图片解析失败 {key}: {exc}")
             # 损坏的缓存删除，下次重新下载
-            try:
-                self.cache_path(key).unlink(missing_ok=True)
-            except OSError:
-                pass
+            await asyncio.to_thread(self.invalidate_cache, key)
             return None
 
     async def fetch_audio_path(self, key: str, timeout: int = 120) -> Optional[Path]:
-        data = await self.fetch_bytes(
-            key, max_bytes=MAX_AUDIO_BYTES, timeout=timeout
-        )
-        if not data:
-            return None
         path = self.cache_path(key)
-        return path if path.exists() else None
+        if await asyncio.to_thread(self._check_cached_audio_sync, path):
+            return path
+
+        lock = self._acquire_key_lock(key)
+        try:
+            async with lock:
+                if await asyncio.to_thread(self._check_cached_audio_sync, path):
+                    return path
+
+                url = self.get_url(key)
+                data = await self.http.get_bytes(
+                    url,
+                    retries=int(self.config.get("download_retries", 3) or 3),
+                    timeout=timeout or int(self.config.get("request_timeout", 60) or 60),
+                    max_bytes=MAX_AUDIO_BYTES,
+                    reject_html=True,
+                )
+                if not data:
+                    return None
+                try:
+                    await asyncio.to_thread(self._write_cache_atomic_sync, path, data)
+                except OSError as exc:
+                    logger.warning(f"[OurNotes] 写入音频缓存失败 {path}: {exc}")
+                    return None
+                return path if await asyncio.to_thread(path.exists) else None
+        finally:
+            self._release_key_lock(key, lock)
 
     # ---------- 预热 ----------
 
@@ -194,7 +313,7 @@ class AssetService:
             nonlocal done, failed
             if self._stopping:
                 return
-            if self.is_cached(key):
+            if await asyncio.to_thread(self.is_cached, key):
                 done += 1
                 return
             async with semaphore:
@@ -224,10 +343,18 @@ class AssetService:
     def cleanup_cache(self, max_mb: Optional[int] = None) -> int:
         """按 mtime 从旧到新删除缓存，直到低于上限的 80%。返回删除文件数。"""
         if max_mb is None:
-            max_mb = int(self.config.get("asset_cache_max_mb", 1024) or 1024)
+            raw_max = self.config.get("asset_cache_max_mb", 1024)
+            if raw_max is None or raw_max == "":
+                max_mb = 1024
+            else:
+                try:
+                    max_mb = int(raw_max)
+                except (TypeError, ValueError):
+                    max_mb = 1024
         if max_mb <= 0:
             return 0
 
+        now = time.time()
         files: list[tuple[float, int, Path]] = []
         total = 0
         try:
@@ -237,6 +364,14 @@ class AssetService:
                 try:
                     stat = path.stat()
                 except OSError:
+                    continue
+                if path.name.endswith(".tmp"):
+                    # 仅清理遗留的孤立临时文件，避免误删正在写入的缓存。
+                    if now - stat.st_mtime > 600:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     continue
                 files.append((stat.st_mtime, stat.st_size, path))
                 total += stat.st_size

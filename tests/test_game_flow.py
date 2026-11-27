@@ -449,7 +449,7 @@ async def test_score_ranking_help_commands(tmp_path, monkeypatch):
             isinstance(item, tuple) and item[0] == "image" for item in ranking
         ), ranking
 
-        for game, command in (
+        for game, _command in (
             ("song", "猜歌排行榜"),
             ("card", "猜卡面排行榜"),
             ("jacket", "猜曲绘排行榜"),

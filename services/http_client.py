@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sys
 from typing import Iterable, Optional
 
 import aiohttp
@@ -55,22 +56,25 @@ class HttpClient:
         await self._get_session()
 
     async def close(self) -> None:
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        async with self._session_lock:
+            if self._session and not self._session.closed:
+                await self._session.close()
+            self._session = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is not None and not self._session.closed:
             return self._session
         async with self._session_lock:
             if self._session is None or self._session.closed:
-                connector = aiohttp.TCPConnector(
-                    limit=max(8, self.concurrency * 3),
-                    limit_per_host=max(4, self.concurrency * 2),
-                    ttl_dns_cache=300,
-                    enable_cleanup_closed=True,
-                    force_close=False,
-                )
+                connector_kwargs = {
+                    "limit": max(8, self.concurrency * 3),
+                    "limit_per_host": max(4, self.concurrency * 2),
+                    "ttl_dns_cache": 300,
+                    "force_close": False,
+                }
+                if sys.version_info < (3, 12, 7):
+                    connector_kwargs["enable_cleanup_closed"] = True
+                connector = aiohttp.TCPConnector(**connector_kwargs)
                 self._session = aiohttp.ClientSession(
                     connector=connector,
                     timeout=aiohttp.ClientTimeout(
@@ -94,6 +98,7 @@ class HttpClient:
         timeout: Optional[int] = None,
         headers: Optional[dict] = None,
         max_bytes: Optional[int] = None,
+        reject_html: bool = False,
     ) -> Optional[bytes]:
         """下载 URL 的完整内容。404 返回 None；其它失败重试后返回 None。"""
         attempts = max(1, int(retries if retries is not None else self.retries))
@@ -123,13 +128,32 @@ class HttpClient:
                             )
                             return None
                     else:
+                        if reject_html:
+                            content_type = str(
+                                response.headers.get("Content-Type") or ""
+                            ).lower()
+                            if "text/html" in content_type:
+                                last_error = RuntimeError(
+                                    f"Unexpected HTML response ({content_type})"
+                                )
+                                if attempt >= attempts:
+                                    logger.warning(
+                                        f"[OurNotes] 资源返回 HTML 页面，拒绝缓存: {url}"
+                                    )
+                                    return None
+                                raise last_error
                         if max_bytes is not None:
                             length = response.headers.get("Content-Length")
-                            if length and int(length) > max_bytes:
-                                logger.warning(
-                                    f"[OurNotes] 资源超过大小限制 {max_bytes}: {url}"
-                                )
-                                return None
+                            if length:
+                                try:
+                                    parsed_length = int(length)
+                                except (TypeError, ValueError):
+                                    parsed_length = 0
+                                if parsed_length > max_bytes:
+                                    logger.warning(
+                                        f"[OurNotes] 资源超过大小限制 {max_bytes}: {url}"
+                                    )
+                                    return None
                         chunks: list[bytes] = []
                         size = 0
                         async for chunk in response.content.iter_chunked(64 * 1024):
@@ -140,7 +164,18 @@ class HttpClient:
                                 )
                                 return None
                             chunks.append(chunk)
-                        return b"".join(chunks)
+                        data = b"".join(chunks)
+                        if reject_html:
+                            head = data[:64].lstrip().lower()
+                            if head.startswith((b"<!doctype", b"<html")):
+                                last_error = RuntimeError("Unexpected HTML body")
+                                if attempt >= attempts:
+                                    logger.warning(
+                                        f"[OurNotes] 资源内容为 HTML 页面，拒绝缓存: {url}"
+                                    )
+                                    return None
+                                raise last_error
+                        return data
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 网络异常种类很多

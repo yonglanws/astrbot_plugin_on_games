@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import os
 import random
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +26,10 @@ try:
 except ImportError:  # pragma: no cover
     LANCZOS = 1
 
-from pilmoji import Pilmoji
+try:
+    from pilmoji import Pilmoji
+except Exception:  # noqa: BLE001
+    Pilmoji = None  # type: ignore
 
 try:
     from astrbot.api import logger
@@ -139,6 +143,11 @@ class ImageService:
         # 按 (font_path, size) 懒加载并去重缓存，避免启动期直接 mmap 8 份 .ttf
         self._font_cache: OrderedDict[tuple[str, int], object] = OrderedDict()
         self._font_cache_max = 16
+        self._font_lock = threading.Lock()
+        # Pilmoji 远端 CDN 异常熔断冷却（秒），避免 SSL/网络故障逐行阻塞或打挂排行榜渲染
+        self._pilmoji_cooldown_seconds = 120.0
+        self._pilmoji_disabled_until = 0.0
+        self._pilmoji_lock = threading.Lock()
 
     # ---------- 配置 ----------
 
@@ -204,10 +213,11 @@ class ImageService:
     def _get_font(self, size: int):
         font_path = self.resources_dir / "font.ttf"
         key = (str(font_path), int(size))
-        cached = self._font_cache.get(key)
-        if cached is not None:
-            self._font_cache.move_to_end(key)
-            return cached
+        with self._font_lock:
+            cached = self._font_cache.get(key)
+            if cached is not None:
+                self._font_cache.move_to_end(key)
+                return cached
         font = None
         try:
             if font_path.exists():
@@ -216,14 +226,116 @@ class ImageService:
             logger.error(f"[OurNotes] 字体加载失败: {exc}")
         if font is None:
             font = ImageFont.load_default()
-        self._font_cache[key] = font
-        self._font_cache.move_to_end(key)
-        while len(self._font_cache) > self._font_cache_max:
-            self._font_cache.popitem(last=False)
-        return font
+        with self._font_lock:
+            existing = self._font_cache.get(key)
+            if existing is not None:
+                self._font_cache.move_to_end(key)
+                return existing
+            self._font_cache[key] = font
+            self._font_cache.move_to_end(key)
+            while len(self._font_cache) > self._font_cache_max:
+                self._font_cache.popitem(last=False)
+            return font
 
     def clear_fonts(self) -> None:
-        self._font_cache.clear()
+        with self._font_lock:
+            self._font_cache.clear()
+
+    # ---------- Emoji / Pilmoji 安全绘制 ----------
+
+    @staticmethod
+    def _contains_emoji(text: str) -> bool:
+        for ch in text:
+            cp = ord(ch)
+            if (
+                cp > 0xFFFF
+                or 0x2600 <= cp <= 0x27BF
+                or 0x2300 <= cp <= 0x23FF
+                or cp in (0x200D, 0xFE0E, 0xFE0F, 0x20E3)
+            ):
+                return True
+        return False
+
+    def _pilmoji_available(self) -> bool:
+        if Pilmoji is None:
+            return False
+        with self._pilmoji_lock:
+            return time.monotonic() >= self._pilmoji_disabled_until
+
+    def _trip_pilmoji_breaker(self, exc: Exception) -> None:
+        with self._pilmoji_lock:
+            now = time.monotonic()
+            was_active = now >= self._pilmoji_disabled_until
+            self._pilmoji_disabled_until = now + self._pilmoji_cooldown_seconds
+        if was_active:
+            logger.warning(
+                f"[OurNotes] Pilmoji 远端表情渲染失败，{int(self._pilmoji_cooldown_seconds)}秒内回退纯 PIL 文本渲染: {exc}"
+            )
+
+    @staticmethod
+    def _pil_draw_text(
+        draw: ImageDraw.ImageDraw,
+        xy: tuple[float, float],
+        text: str,
+        *,
+        font,
+        fill,
+        anchor: Optional[str] = None,
+    ) -> None:
+        try:
+            if anchor:
+                draw.text(xy, text, font=font, fill=fill, anchor=anchor)
+            else:
+                draw.text(xy, text, font=font, fill=fill)
+        except ValueError:
+            draw.text(xy, text, font=font, fill=fill)
+
+    def _draw_text_safe(
+        self,
+        draw: ImageDraw.ImageDraw,
+        pilmoji_holder: dict,
+        img: Image.Image,
+        xy: tuple[float, float],
+        text: str,
+        *,
+        font,
+        fill,
+        anchor: Optional[str] = None,
+        emoji_position_offset: tuple[int, int] = (0, 0),
+    ) -> None:
+        if not text:
+            return
+        if self._contains_emoji(text) and self._pilmoji_available():
+            try:
+                pilmoji_ctx = pilmoji_holder.get("ctx")
+                if pilmoji_ctx is None:
+                    pilmoji_ctx = Pilmoji(img)
+                    pilmoji_ctx.__enter__()
+                    pilmoji_holder["ctx"] = pilmoji_ctx
+                kwargs = {
+                    "font": font,
+                    "fill": fill,
+                    "emoji_position_offset": emoji_position_offset,
+                }
+                if anchor:
+                    kwargs["anchor"] = anchor
+                pilmoji_ctx.text(xy, text, **kwargs)
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._trip_pilmoji_breaker(exc)
+        self._pil_draw_text(draw, xy, text, font=font, fill=fill, anchor=anchor)
+
+    @staticmethod
+    def _text_size(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int]:
+        try:
+            bbox = draw.textbbox((0, 0), text, font=font)
+            return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+        except Exception:
+            try:
+                bbox = font.getbbox(text)
+                return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+            except Exception:
+                return len(text) * 10, 20
 
     @property
     def title_font(self):
@@ -263,6 +375,7 @@ class ImageService:
     def _shuffle_blocks(img: Image.Image, block_size: int = 50) -> Image.Image:
         try:
             w, h = img.size
+            block_size = max(1, int(block_size))
             result = Image.new(img.mode, (w, h))
             positions = [
                 (x, y)
@@ -280,10 +393,13 @@ class ImageService:
                 new_h = min(block_size, h - new_y)
                 if current_w != new_w or current_h != new_h:
                     try:
-                        block = block.resize((new_w, new_h), LANCZOS)
+                        resized = block.resize((new_w, new_h), LANCZOS)
                     except Exception:
-                        block = block.resize((new_w, new_h))
+                        resized = block.resize((new_w, new_h))
+                    block.close()
+                    block = resized
                 result.paste(block, (new_x, new_y))
+                block.close()
             return result
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 分块打乱失败: {exc}", exc_info=True)
@@ -293,11 +409,13 @@ class ImageService:
     def _horizontal_slice(img: Image.Image, slice_count: int = 8) -> Image.Image:
         try:
             w, h = img.size
-            slice_count = max(2, int(slice_count))
-            slice_height = h // slice_count
+            slice_count = max(2, min(int(slice_count), max(2, h)))
+            slice_height = max(1, h // slice_count)
             slices = []
             for i in range(slice_count):
                 y_start = i * slice_height
+                if y_start >= h:
+                    break
                 y_end = (i + 1) * slice_height if i < slice_count - 1 else h
                 slices.append(img.crop((0, y_start, w, y_end)))
             random.shuffle(slices)
@@ -306,6 +424,7 @@ class ImageService:
             for piece in slices:
                 result.paste(piece, (0, y_offset))
                 y_offset += piece.size[1]
+                piece.close()
             return result
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 横向切割失败: {exc}", exc_info=True)
@@ -315,11 +434,13 @@ class ImageService:
     def _vertical_slice(img: Image.Image, slice_count: int = 8) -> Image.Image:
         try:
             w, h = img.size
-            slice_count = max(2, int(slice_count))
-            slice_width = w // slice_count
+            slice_count = max(2, min(int(slice_count), max(2, w)))
+            slice_width = max(1, w // slice_count)
             slices = []
             for i in range(slice_count):
                 x_start = i * slice_width
+                if x_start >= w:
+                    break
                 x_end = (i + 1) * slice_width if i < slice_count - 1 else w
                 slices.append(img.crop((x_start, 0, x_end, h)))
             random.shuffle(slices)
@@ -328,6 +449,7 @@ class ImageService:
             for piece in slices:
                 result.paste(piece, (x_offset, 0))
                 x_offset += piece.size[0]
+                piece.close()
             return result
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 纵向切割失败: {exc}", exc_info=True)
@@ -337,8 +459,8 @@ class ImageService:
     def _crop_area(img: Image.Image, crop_ratio: float = 0.5) -> Image.Image:
         try:
             w, h = img.size
-            crop_w = max(int(w * crop_ratio), 50)
-            crop_h = max(int(h * crop_ratio), 50)
+            crop_w = min(w, max(int(w * crop_ratio), 50))
+            crop_h = min(h, max(int(h * crop_ratio), 50))
             max_x = max(0, w - crop_w)
             max_y = max(0, h - crop_h)
             x = random.randint(0, max_x) if max_x else 0
@@ -420,20 +542,27 @@ class ImageService:
         side = min(width, height)
         left = (width - side) // 2
         top = (height - side) // 2
-        cover = (
-            image.crop((left, top, left + side, top + side))
-            .convert("RGBA")
-            .resize((size, size), LANCZOS)
-        )
+        cropped = image.crop((left, top, left + side, top + side))
+        try:
+            rgba = cropped.convert("RGBA")
+        finally:
+            cropped.close()
+        try:
+            cover = rgba.resize((size, size), LANCZOS)
+        finally:
+            rgba.close()
         mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).rounded_rectangle(
-            [0, 0, size, size], radius=10, fill=255
-        )
-        output = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        output.paste(cover, (0, 0))
-        output.putalpha(mask)
-        cover.close()
-        return output
+        try:
+            ImageDraw.Draw(mask).rounded_rectangle(
+                [0, 0, size, size], radius=10, fill=255
+            )
+            output = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            output.paste(cover, (0, 0))
+            output.putalpha(mask)
+            return output
+        finally:
+            cover.close()
+            mask.close()
 
     def create_options_image(
         self,
@@ -443,6 +572,7 @@ class ImageService:
     ) -> Optional[str]:
         output_dir = Path(output_dir or self.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        img: Optional[Image.Image] = None
         try:
             columns = 2
             card_w, card_h = 480, 160
@@ -483,8 +613,10 @@ class ImageService:
                 if jacket is not None:
                     try:
                         cover = self._square_cover(jacket, cover_size)
-                        img.paste(cover, (cover_x, cover_y), cover)
-                        cover.close()
+                        try:
+                            img.paste(cover, (cover_x, cover_y), cover)
+                        finally:
+                            cover.close()
                     except Exception:
                         jacket = None
                 if jacket is None:
@@ -549,6 +681,12 @@ class ImageService:
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 生成选项图失败: {exc}", exc_info=True)
             return None
+        finally:
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
 
     # ---------- 排行榜 ----------
 
@@ -560,6 +698,8 @@ class ImageService:
     ) -> Optional[str]:
         output_dir = Path(output_dir or self.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        img: Optional[Image.Image] = None
+        pilmoji_holder: dict = {}
         try:
             width = 850
             base_height = 250
@@ -568,19 +708,28 @@ class ImageService:
 
             bg_start = (230, 240, 255)
             bg_end = (200, 210, 240)
-            img = Image.new("RGB", (width, height), bg_start)
-            draw_bg = ImageDraw.Draw(img)
-            for y in range(height):
-                ratio = y / height
-                color = tuple(
-                    int(bg_start[i] + (bg_end[i] - bg_start[i]) * ratio) for i in range(3)
-                )
-                draw_bg.line([(0, y), (width, y)], fill=color)
+            base_bg = Image.new("RGB", (width, height), bg_start)
+            try:
+                draw_bg = ImageDraw.Draw(base_bg)
+                for y in range(height):
+                    ratio = y / height
+                    color = tuple(
+                        int(bg_start[i] + (bg_end[i] - bg_start[i]) * ratio)
+                        for i in range(3)
+                    )
+                    draw_bg.line([(0, y), (width, y)], fill=color)
+                rgba_bg = base_bg.convert("RGBA")
+            finally:
+                base_bg.close()
 
-            if img.mode != "RGBA":
-                img = img.convert("RGBA")
-            white_overlay = Image.new("RGBA", img.size, (255, 255, 255, 100))
-            img = Image.alpha_composite(img, white_overlay)
+            white_overlay = Image.new("RGBA", rgba_bg.size, (255, 255, 255, 100))
+            try:
+                img = Image.alpha_composite(rgba_bg, white_overlay)
+            finally:
+                rgba_bg.close()
+                white_overlay.close()
+
+            draw = ImageDraw.Draw(img)
 
             font_color = (30, 30, 50)
             shadow_color = (180, 180, 190, 128)
@@ -588,181 +737,214 @@ class ImageService:
             score_color = (235, 120, 20)
             accuracy_color = (0, 128, 128)
 
-            with Pilmoji(img) as pilmoji:
-                center_x, title_y = int(width / 2), 80
-                pilmoji.text(
-                    (center_x + 2, title_y + 2),
-                    title_text,
-                    font=self.title_font,
-                    fill=shadow_color,
-                    anchor="mm",
-                    emoji_position_offset=(0, 6),
+            center_x, title_y = int(width / 2), 80
+            self._draw_text_safe(
+                draw,
+                pilmoji_holder,
+                img,
+                (center_x + 2, title_y + 2),
+                title_text,
+                font=self.title_font,
+                fill=shadow_color,
+                anchor="mm",
+                emoji_position_offset=(0, 6),
+            )
+            self._draw_text_safe(
+                draw,
+                pilmoji_holder,
+                img,
+                (center_x, title_y),
+                title_text,
+                font=self.title_font,
+                fill=font_color,
+                anchor="mm",
+                emoji_position_offset=(0, 6),
+            )
+
+            headers = ["排名", "玩家", "总分", "正确率", "总次数"]
+            col_positions_header = [40, 150, 500, 610, 720]
+            title_height = self._text_size(draw, title_text, self.title_font)[1]
+            current_y = title_y + int(title_height / 2) + 45
+            for header, col_x in zip(headers, col_positions_header, strict=True):
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (col_x, current_y),
+                    header,
+                    font=self.header_font,
+                    fill=header_color,
                 )
-                pilmoji.text(
-                    (center_x, title_y),
-                    title_text,
-                    font=self.title_font,
+
+            current_y += 55
+            rank_icons = ["🥇", "🥈", "🥉"]
+
+            for i, row in enumerate(rows):
+                user_id = str(row[0])
+                user_name = row[1] or ""
+                custom_name = row[2] if len(row) > 2 else None
+                score = str(row[3] if len(row) > 3 else 0)
+                attempts_raw = row[4] if len(row) > 4 else 0
+                correct_raw = row[5] if len(row) > 5 else 0
+                is_unbound_official = bool(row[6]) if len(row) > 6 else False
+
+                attempts = int(attempts_raw or 0)
+                correct = int(correct_raw or 0)
+                preferred = custom_name if custom_name else user_name
+                if self.display_name_resolver:
+                    display_name = self.display_name_resolver(user_id, preferred)
+                else:
+                    display_name = preferred or "未知用户"
+                accuracy = (
+                    f"{(correct * 100 / attempts if attempts > 0 else 0):.1f}%"
+                )
+
+                rank = i + 1
+                col_positions = [40, 150, 500, 610, 720]
+                rank_num_align_x = 130
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (rank_num_align_x, current_y),
+                    str(rank),
+                    font=self.body_font,
                     fill=font_color,
-                    anchor="mm",
-                    emoji_position_offset=(0, 6),
+                    anchor="ra",
                 )
-
-                headers = ["排名", "玩家", "总分", "正确率", "总次数"]
-                col_positions_header = [40, 150, 500, 610, 720]
-                title_height = pilmoji.getsize(title_text, font=self.title_font)[1]
-                current_y = title_y + int(title_height / 2) + 45
-                for header in headers:
-                    pilmoji.text(
-                        (col_positions_header.pop(0), current_y),
-                        header,
-                        font=self.header_font,
-                        fill=header_color,
-                    )
-
-                current_y += 55
-                rank_icons = ["🥇", "🥈", "🥉"]
-
-                for i, row in enumerate(rows):
-                    user_id = str(row[0])
-                    user_name = row[1] or ""
-                    custom_name = row[2] if len(row) > 2 else None
-                    score = str(row[3] if len(row) > 3 else 0)
-                    attempts_raw = row[4] if len(row) > 4 else 0
-                    correct_raw = row[5] if len(row) > 5 else 0
-                    is_unbound_official = bool(row[6]) if len(row) > 6 else False
-
-                    attempts = int(attempts_raw or 0)
-                    correct = int(correct_raw or 0)
-                    preferred = custom_name if custom_name else user_name
-                    if self.display_name_resolver:
-                        display_name = self.display_name_resolver(user_id, preferred)
-                    else:
-                        display_name = preferred or "未知用户"
-                    accuracy = (
-                        f"{(correct * 100 / attempts if attempts > 0 else 0):.1f}%"
-                    )
-
-                    rank = i + 1
-                    col_positions = [40, 150, 500, 610, 720]
-                    rank_num_align_x = 130
-                    pilmoji.text(
-                        (rank_num_align_x, current_y),
-                        str(rank),
-                        font=self.body_font,
-                        fill=font_color,
-                        anchor="ra",
-                    )
-                    if i < 3:
-                        pilmoji.text(
-                            (col_positions[0], current_y - 30),
-                            rank_icons[i],
-                            font=self.medal_font,
-                            fill=font_color,
-                        )
-
-                    name_x = col_positions[1]
-                    if is_unbound_official:
-                        badge_text = "未绑定QQ"
-                        badge_width = (
-                            pilmoji.getsize(badge_text, font=self.id_font)[0] + 16
-                        )
-                        badge_height = 26
-                        badge_y = current_y + 3
-                        draw = ImageDraw.Draw(img)
-                        draw.rounded_rectangle(
-                            [
-                                name_x,
-                                badge_y,
-                                name_x + badge_width,
-                                badge_y + badge_height,
-                            ],
-                            radius=8,
-                            fill=(115, 125, 150, 230),
-                        )
-                        pilmoji.text(
-                            (name_x + 8, badge_y + 4),
-                            badge_text,
-                            font=self.id_font,
-                            fill=(255, 255, 255, 255),
-                        )
-                        name_x += badge_width + 10
-
-                    max_name_width = col_positions[2] - name_x - 20
-                    try:
-                        if self.body_font.getbbox(display_name)[2] > max_name_width:
-                            while (
-                                self.body_font.getbbox(display_name + "...")[2]
-                                > max_name_width
-                                and len(display_name) > 0
-                            ):
-                                display_name = display_name[:-1]
-                            display_name += "..."
-                    except Exception:
-                        pass
-
-                    pilmoji.text(
-                        (name_x, current_y),
-                        display_name,
-                        font=self.body_font,
+                if i < 3:
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (col_positions[0], current_y - 30),
+                        rank_icons[i],
+                        font=self.medal_font,
                         fill=font_color,
                     )
-                    id_text = f"{user_name} ID: {user_id}"
-                    max_id_width = col_positions[2] - col_positions[1] - 20
-                    try:
-                        if self.id_font.getbbox(id_text)[2] > max_id_width:
-                            while (
-                                self.id_font.getbbox(id_text + "...")[2] > max_id_width
-                                and len(id_text) > 0
-                            ):
-                                id_text = id_text[:-1]
-                            id_text += "..."
-                    except Exception:
-                        pass
-                    pilmoji.text(
-                        (col_positions[1], current_y + 32),
-                        id_text,
+
+                name_x = col_positions[1]
+                if is_unbound_official:
+                    badge_text = "未绑定QQ"
+                    badge_width = (
+                        self._text_size(draw, badge_text, self.id_font)[0] + 16
+                    )
+                    badge_height = 26
+                    badge_y = current_y + 3
+                    draw.rounded_rectangle(
+                        [
+                            name_x,
+                            badge_y,
+                            name_x + badge_width,
+                            badge_y + badge_height,
+                        ],
+                        radius=8,
+                        fill=(115, 125, 150, 230),
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (name_x + 8, badge_y + 4),
+                        badge_text,
                         font=self.id_font,
-                        fill=header_color,
+                        fill=(255, 255, 255, 255),
                     )
-                    pilmoji.text(
-                        (col_positions[2], current_y),
-                        score,
-                        font=self.body_font,
-                        fill=score_color,
-                    )
-                    pilmoji.text(
-                        (col_positions[3], current_y),
-                        accuracy,
-                        font=self.body_font,
-                        fill=accuracy_color,
-                    )
-                    pilmoji.text(
-                        (col_positions[4], current_y),
-                        str(attempts),
-                        font=self.body_font,
-                        fill=font_color,
-                    )
+                    name_x += badge_width + 10
 
-                    separator_y = current_y + 60
-                    if i < len(rows) - 1:
-                        draw = ImageDraw.Draw(img)
-                        draw.line(
-                            [(30, separator_y), (width - 30, separator_y)],
-                            fill=(200, 200, 210, 128),
-                            width=1,
-                        )
-                    current_y += 70
+                max_name_width = col_positions[2] - name_x - 20
+                try:
+                    if self.body_font.getbbox(display_name)[2] > max_name_width:
+                        while (
+                            self.body_font.getbbox(display_name + "...")[2]
+                            > max_name_width
+                            and len(display_name) > 0
+                        ):
+                            display_name = display_name[:-1]
+                        display_name += "..."
+                except Exception:
+                    pass
 
-                footer_text = (
-                    f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (name_x, current_y),
+                    display_name,
+                    font=self.body_font,
+                    fill=font_color,
                 )
-                pilmoji.text(
-                    (center_x, height - 25),
-                    footer_text,
+                id_text = f"{user_name} ID: {user_id}"
+                max_id_width = col_positions[2] - col_positions[1] - 20
+                try:
+                    if self.id_font.getbbox(id_text)[2] > max_id_width:
+                        while (
+                            self.id_font.getbbox(id_text + "...")[2] > max_id_width
+                            and len(id_text) > 0
+                        ):
+                            id_text = id_text[:-1]
+                        id_text += "..."
+                except Exception:
+                    pass
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (col_positions[1], current_y + 32),
+                    id_text,
                     font=self.id_font,
                     fill=header_color,
-                    anchor="ms",
                 )
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (col_positions[2], current_y),
+                    score,
+                    font=self.body_font,
+                    fill=score_color,
+                )
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (col_positions[3], current_y),
+                    accuracy,
+                    font=self.body_font,
+                    fill=accuracy_color,
+                )
+                self._draw_text_safe(
+                    draw,
+                    pilmoji_holder,
+                    img,
+                    (col_positions[4], current_y),
+                    str(attempts),
+                    font=self.body_font,
+                    fill=font_color,
+                )
+
+                separator_y = current_y + 60
+                if i < len(rows) - 1:
+                    draw.line(
+                        [(30, separator_y), (width - 30, separator_y)],
+                        fill=(200, 200, 210, 128),
+                        width=1,
+                    )
+                current_y += 70
+
+            footer_text = (
+                f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            self._draw_text_safe(
+                draw,
+                pilmoji_holder,
+                img,
+                (center_x, height - 25),
+                footer_text,
+                font=self.id_font,
+                fill=header_color,
+                anchor="ms",
+            )
 
             path = output_dir / f"ranking_{time.time_ns()}.png"
             img.save(path)
@@ -770,6 +952,18 @@ class ImageService:
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 渲染排行榜失败: {exc}", exc_info=True)
             return None
+        finally:
+            pilmoji_ctx = pilmoji_holder.get("ctx")
+            if pilmoji_ctx is not None:
+                try:
+                    pilmoji_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+            if img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
 
     # ---------- 压缩 ----------
 
@@ -780,22 +974,35 @@ class ImageService:
         quality: int = 90,
         prefix: str = "answer",
     ) -> Optional[str]:
+        owned: list[Image.Image] = []
         try:
             img.thumbnail((max_size, max_size), LANCZOS)
-            if img.mode in ("RGBA", "P", "LA"):
-                background = Image.new("RGB", img.size, (255, 255, 255))
-                if img.mode == "P":
-                    img = img.convert("RGBA")
-                mask = img.split()[-1] if img.mode in ("RGBA", "LA") else None
-                background.paste(img, mask=mask)
-                img = background
-            elif img.mode != "RGB":
-                img = img.convert("RGB")
+            target = img
+            if target.mode in ("RGBA", "P", "LA"):
+                background = Image.new("RGB", target.size, (255, 255, 255))
+                owned.append(background)
+                if target.mode == "P":
+                    converted = target.convert("RGBA")
+                    owned.append(converted)
+                    target = converted
+                mask = target.split()[-1] if target.mode in ("RGBA", "LA") else None
+                background.paste(target, mask=mask)
+                target = background
+            elif target.mode != "RGB":
+                converted = target.convert("RGB")
+                owned.append(converted)
+                target = converted
 
             os.makedirs(self.output_dir, exist_ok=True)
             path = self.output_dir / f"{prefix}_{time.time_ns()}.jpg"
-            img.save(path, format="JPEG", quality=quality, optimize=True)
+            target.save(path, format="JPEG", quality=quality, optimize=True)
             return str(path)
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 压缩图片失败: {exc}")
             return None
+        finally:
+            for item in owned:
+                try:
+                    item.close()
+                except Exception:
+                    pass

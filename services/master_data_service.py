@@ -16,9 +16,12 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import random
 import re
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -131,15 +134,36 @@ class MasterDataService:
 
     # ---------- 生命周期 ----------
 
+    def _load_startup_data_sync(
+        self,
+    ) -> tuple[dict[str, Any], Optional[tuple[list[dict], list[dict], list[dict], list[dict], str]]]:
+        meta: dict[str, Any] = {}
+        if self.meta_path.exists():
+            try:
+                loaded_meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    meta = loaded_meta
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[OurNotes] meta.json 解析失败，将重建: {exc}")
+        derived = self._read_derived_sync(meta)
+        return meta, derived
+
     async def start(self) -> None:
         await self._http.start()
-        self._load_meta()
-        loaded = self._load_derived()
-        if loaded:
+        meta, derived = await asyncio.to_thread(self._load_startup_data_sync)
+        if self._stopping:
+            return
+        self.meta = meta
+        if derived is not None:
+            songs, cards, characters, bands, version = derived
+            self.songs = songs
+            self.cards = cards
+            self.characters = characters
+            self.bands = bands
+            self.version = version
             logger.info(
                 f"[OurNotes] 本地题库加载完成：{len(self.songs)} 首歌 / "
-                f"{len(self.cards)} 张卡 / {len(self.characters)} 个角色，"
-                f"版本 {self.version}"
+                f"{len(self.cards)} 张卡 / {len(self.characters)} 个角色"
             )
             self._notify_updated()
 
@@ -189,8 +213,16 @@ class MasterDataService:
 
     # ---------- 周期更新 ----------
 
+    async def _run_periodic_refresh(self) -> None:
+        try:
+            await self.refresh_if_stale()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[OurNotes] 周期题库更新失败: {exc}", exc_info=True)
+
     async def _update_loop(self) -> None:
-        # 启动错峰检查，避免与其他游戏插件同时打满网络与内存；之后每 30 分钟检查一次。
+        # 启动错峰检查，避免与其他游戏插件同时打满网络与内存；冷启动失败时短退避重试，就绪后每 30 分钟检查一次。
         if self.startup_delay is not None:
             delay = max(0.0, float(self.startup_delay))
         else:
@@ -204,18 +236,68 @@ class MasterDataService:
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 首次题库检查失败: {exc}", exc_info=True)
 
+        cold_retry_delay = 60.0
         while not self._stopping:
-            try:
-                await asyncio.sleep(1800)
-                await self.refresh_if_stale()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"[OurNotes] 周期题库更新失败: {exc}", exc_info=True)
+            wait_seconds = 1800.0 if self.is_ready() else cold_retry_delay
+            await asyncio.sleep(wait_seconds)
+            if self._stopping:
+                break
+            await self._run_periodic_refresh()
+            if self.is_ready():
+                cold_retry_delay = 60.0
+            else:
+                cold_retry_delay = min(300.0, cold_retry_delay * 2.0)
+
+    def _build_and_persist_sync(
+        self, raw: dict[str, Any], *, write_raw: bool
+    ) -> Optional[tuple[list[dict], list[dict], list[dict], list[dict]]]:
+        try:
+            songs, cards, characters, bands = self._build_derived(raw)
+            if not songs or not cards or not characters:
+                logger.error("[OurNotes] 派生题库为空，保留旧数据。")
+                return None
+            if write_raw:
+                self._write_raw(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[OurNotes] 派生题库构建失败: {exc}", exc_info=True)
+            return None
+        finally:
+            raw.clear()
+            del raw
+            gc.collect()
+
+        self._write_derived_files(songs, cards, characters, bands)
+        return songs, cards, characters, bands
+
+    def _rebuild_from_local_raw_sync(
+        self, expected_version: str = ""
+    ) -> Optional[tuple[list[dict], list[dict], list[dict], list[dict]]]:
+        raw = self._load_local_raw()
+        if raw is None and self.shared_cache_dir is not None:
+            shared = self._load_shared_raw(expected_version=expected_version)
+            if shared is not None:
+                raw, _ = shared
+        if raw is None:
+            return None
+        try:
+            songs, cards, characters, bands = self._build_derived(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[OurNotes] 本地题库重建失败: {exc}", exc_info=True)
+            return None
+        finally:
+            raw.clear()
+            del raw
+            gc.collect()
+        if not songs or not cards or not characters:
+            return None
+        self._write_derived_files(songs, cards, characters, bands)
+        return songs, cards, characters, bands
 
     async def refresh_if_stale(self, force: bool = False) -> bool:
         """按配置间隔刷新题库；返回是否有更新。"""
         async with self._fetch_lock:
+            if self._stopping:
+                return False
             now = time.time()
             interval = self.update_interval_hours * 3600
             last_check = float(self.meta.get("checked_at") or 0)
@@ -223,6 +305,8 @@ class MasterDataService:
                 return False
 
             remote = await self._fetch_remote_version()
+            if self._stopping:
+                return False
             remote_version = ""
             if isinstance(remote, dict):
                 region_info = (remote.get("regions") or {}).get(REGION) or {}
@@ -231,12 +315,32 @@ class MasterDataService:
             # 派生规则变化时优先用本地原始 master 文件离线重建，避免网络失败后
             # 继续沿用旧规则的派生数据（例如卡面 key 仍是缩略图）。
             rule = int(self.meta.get("derived_rule") or 0)
+            local_version = str(self.meta.get("version") or "")
             if (
                 not force
                 and rule != DERIVED_RULE
-                and (not remote_version or remote_version == self.meta.get("version"))
+                and (not remote_version or remote_version == local_version)
             ):
-                if self._rebuild_from_local_raw(now):
+                rebuilt = await asyncio.to_thread(
+                    self._rebuild_from_local_raw_sync, local_version
+                )
+                if rebuilt is not None:
+                    if self._stopping:
+                        return False
+                    songs, cards, characters, bands = rebuilt
+                    self.songs = songs
+                    self.cards = cards
+                    self.characters = characters
+                    self.bands = bands
+                    self.version = local_version
+                    self.meta["derived_rule"] = DERIVED_RULE
+                    self.meta["checked_at"] = now
+                    await asyncio.to_thread(self._save_meta)
+                    self._notify_updated()
+                    logger.info(
+                        f"[OurNotes] 已用本地 master 数据重建题库（规则 {DERIVED_RULE}）："
+                        f"{len(songs)} 首歌 / {len(cards)} 张卡 / {len(characters)} 个角色。"
+                    )
                     return True
 
             if (
@@ -247,7 +351,7 @@ class MasterDataService:
                 and int(self.meta.get("derived_rule") or 0) == DERIVED_RULE
             ):
                 self.meta["checked_at"] = now
-                self._save_meta()
+                await asyncio.to_thread(self._save_meta)
                 return False
 
             if not remote_version:
@@ -256,18 +360,23 @@ class MasterDataService:
                         "[OurNotes] 无法获取 master 版本号，继续使用本地题库。"
                     )
                     self.meta["checked_at"] = now
-                    self._save_meta()
+                    await asyncio.to_thread(self._save_meta)
                     return False
                 logger.warning(
                     "[OurNotes] 无法获取 master 版本号，将尝试直接刷新（可能重复下载）。"
                 )
 
-            # 若配置了共享本地缓存，优先从中加载避免重复下载
+            # 若配置了共享本地缓存，仅在版本校验通过时加载，避免将陈旧数据标记为最新版本
             raw: Optional[dict[str, Any]] = None
             from_shared = False
+            shared_version = ""
             if not force and self.shared_cache_dir is not None:
-                raw = await asyncio.to_thread(self._load_shared_raw)
-                from_shared = raw is not None
+                shared = await asyncio.to_thread(
+                    self._load_shared_raw, remote_version
+                )
+                if shared is not None:
+                    raw, shared_version = shared
+                    from_shared = True
 
             if raw is None:
                 logger.info("[OurNotes] 检测到题库更新，开始下载 master 数据…")
@@ -276,33 +385,35 @@ class MasterDataService:
                     logger.error("[OurNotes] master 数据下载失败，继续使用本地缓存。")
                     return False
 
+            if self._stopping:
+                raw.clear()
+                return False
+
             try:
-                songs, cards, characters, bands = await asyncio.to_thread(
-                    self._build_derived, raw
+                built = await asyncio.to_thread(
+                    self._build_and_persist_sync,
+                    raw,
+                    write_raw=not from_shared,
                 )
             except Exception as exc:  # noqa: BLE001
-                raw.clear()
-                del raw
-                gc.collect()
-                logger.error(f"[OurNotes] 派生题库构建失败: {exc}", exc_info=True)
+                logger.error(f"[OurNotes] 题库落盘失败，保留旧数据: {exc}", exc_info=True)
                 return False
 
-            if not songs or not cards or not characters:
-                raw.clear()
-                del raw
-                gc.collect()
-                logger.error("[OurNotes] 派生题库为空，保留旧数据。")
+            if built is None or self._stopping:
                 return False
 
-            if not from_shared:
-                await asyncio.to_thread(self._write_raw, raw)
-            raw.clear()
-            del raw
-            gc.collect()
+            songs, cards, characters, bands = built
+            self.songs = songs
+            self.cards = cards
+            self.characters = characters
+            self.bands = bands
 
-            self._store_derived(songs, cards, characters, bands)
-
-            self.version = remote_version or datetime.now().strftime("%Y%m%d")
+            if from_shared:
+                self.version = (
+                    shared_version or remote_version or datetime.now().strftime("%Y%m%d")
+                )
+            else:
+                self.version = remote_version or datetime.now().strftime("%Y%m%d")
             self.meta = {
                 "version": self.version,
                 "checked_at": now,
@@ -314,11 +425,11 @@ class MasterDataService:
                     "characters": len(characters),
                 },
             }
-            self._save_meta()
+            await asyncio.to_thread(self._save_meta)
             self._notify_updated()
             logger.info(
                 f"[OurNotes] 题库更新完成：{len(songs)} 首歌 / {len(cards)} 张卡 / "
-                f"{len(characters)} 个角色，版本 {self.version}"
+                f"{len(characters)} 个角色"
             )
             return True
 
@@ -353,11 +464,48 @@ class MasterDataService:
                 return None
         return raw
 
-    def _load_shared_raw(self) -> Optional[dict[str, Any]]:
+    @staticmethod
+    def _read_shared_version(candidate: Path) -> str:
+        """从共享缓存目录读取已记录的版本号，用于防呆校验避免读取陈旧数据。"""
+        version_files = (
+            candidate / "meta.json",
+            candidate.parent / "meta.json",
+            candidate / "current_version.json",
+            candidate.parent / "current_version.json",
+        )
+        seen: set[Path] = set()
+        for path in version_files:
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if isinstance(data.get("regions"), dict):
+                region_info = data["regions"].get(REGION)
+                if isinstance(region_info, dict):
+                    ver = str(region_info.get("version") or "").strip()
+                    if ver:
+                        return ver
+            ver = str(data.get("version") or "").strip()
+            if ver:
+                return ver
+        return ""
+
+    def _load_shared_raw(
+        self, expected_version: str = ""
+    ) -> Optional[tuple[dict[str, Any], str]]:
         if self.shared_cache_dir is None:
             return None
+        expected = str(expected_version or "").strip()
         for candidate in (self.shared_cache_dir / REGION, self.shared_cache_dir):
             if not candidate.is_dir():
+                continue
+            shared_ver = self._read_shared_version(candidate)
+            if expected and shared_ver != expected:
                 continue
             raw: dict[str, Any] = {}
             ok = True
@@ -372,28 +520,22 @@ class MasterDataService:
                     ok = False
                     break
             if ok:
-                return raw
+                return raw, shared_ver
             raw.clear()
         return None
 
     def _rebuild_from_local_raw(self, now: float) -> bool:
         """用本地原始 master 数据按当前派生规则重建题库，不依赖网络。"""
-        raw = self._load_local_raw()
-        if raw is None:
+        local_version = str(self.meta.get("version") or "")
+        rebuilt = self._rebuild_from_local_raw_sync(local_version)
+        if rebuilt is None:
             return False
-        try:
-            songs, cards, characters, bands = self._build_derived(raw)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"[OurNotes] 本地题库重建失败: {exc}", exc_info=True)
-            return False
-        finally:
-            raw.clear()
-            del raw
-            gc.collect()
-        if not songs or not cards or not characters:
-            return False
-        self._store_derived(songs, cards, characters, bands)
-        self.version = str(self.meta.get("version") or "")
+        songs, cards, characters, bands = rebuilt
+        self.songs = songs
+        self.cards = cards
+        self.characters = characters
+        self.bands = bands
+        self.version = local_version
         self.meta["derived_rule"] = DERIVED_RULE
         self.meta["checked_at"] = now
         self._save_meta()
@@ -421,7 +563,9 @@ class MasterDataService:
                     errors.append(filename)
                     return
                 try:
-                    results[filename] = json.loads(data.decode("utf-8"))
+                    results[filename] = await asyncio.to_thread(
+                        json.loads, data.decode("utf-8")
+                    )
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{filename}: {exc}")
 
@@ -440,12 +584,21 @@ class MasterDataService:
     @staticmethod
     def _atomic_write_json(path: Path, data: Any, indent: Optional[int] = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=indent),
-            encoding="utf-8",
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         )
-        tmp.replace(path)
+        try:
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=indent),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     # ---------- 派生题库 ----------
 
@@ -679,17 +832,13 @@ class MasterDataService:
         characters.sort(key=lambda x: x["id"])
         return songs, cards, characters, bands
 
-    def _store_derived(
+    def _write_derived_files(
         self,
         songs: list[dict],
         cards: list[dict],
         characters: list[dict],
         bands: list[dict],
     ) -> None:
-        self.songs = songs
-        self.cards = cards
-        self.characters = characters
-        self.bands = bands
         self._atomic_write_json(self.derived_dir / "songs.json", songs)
         self._atomic_write_json(self.derived_dir / "cards.json", cards)
         self._atomic_write_json(self.derived_dir / "characters.json", characters)
@@ -703,6 +852,19 @@ class MasterDataService:
                 "bands": bands,
             },
         )
+
+    def _store_derived(
+        self,
+        songs: list[dict],
+        cards: list[dict],
+        characters: list[dict],
+        bands: list[dict],
+    ) -> None:
+        self._write_derived_files(songs, cards, characters, bands)
+        self.songs = songs
+        self.cards = cards
+        self.characters = characters
+        self.bands = bands
 
     # ---------- 本地加载 ----------
 
@@ -719,11 +881,14 @@ class MasterDataService:
     def _save_meta(self) -> None:
         self._atomic_write_json(self.meta_path, self.meta, indent=1)
 
-    def _load_derived(self) -> bool:
+    def _read_derived_sync(
+        self, meta: dict[str, Any]
+    ) -> Optional[tuple[list[dict], list[dict], list[dict], list[dict], str]]:
         # 派生规则变化（如卡池稀有度筛选）时，本地派生数据不可用，需重建。
-        rule = int(self.meta.get("derived_rule") or 0)
+        rule = int(meta.get("derived_rule") or 0)
         if rule != DERIVED_RULE:
-            return False
+            return None
+        version = str(meta.get("version") or "unknown")
         all_path = self.derived_dir / "all.json"
         if all_path.exists():
             try:
@@ -733,12 +898,7 @@ class MasterDataService:
                 characters = data.get("characters") or []
                 bands = data.get("bands") or []
                 if songs and cards and characters:
-                    self.songs = songs
-                    self.cards = cards
-                    self.characters = characters
-                    self.bands = bands
-                    self.version = str(self.meta.get("version") or "unknown")
-                    return True
+                    return songs, cards, characters, bands, version
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[OurNotes] 派生题库解析失败: {exc}")
 
@@ -760,15 +920,17 @@ class MasterDataService:
                 else []
             )
             if songs and cards and characters:
-                self.songs = songs
-                self.cards = cards
-                self.characters = characters
-                self.bands = bands
-                self.version = str(self.meta.get("version") or "unknown")
-                return True
+                return songs, cards, characters, bands, version
         except Exception:
             pass
-        return False
+        return None
+
+    def _load_derived(self) -> bool:
+        derived = self._read_derived_sync(self.meta)
+        if derived is None:
+            return False
+        self.songs, self.cards, self.characters, self.bands, self.version = derived
+        return True
 
     def _notify_updated(self) -> None:
         if not self.on_updated:

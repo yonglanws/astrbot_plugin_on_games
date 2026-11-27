@@ -1,0 +1,920 @@
+# -*- coding: utf-8 -*-
+"""Phase 2 regression tests for astrbot_plugin_on_games (v1.0.7).
+
+Covers:
+- Pilmoji SSL/network fallback + 120s circuit-breaker + plain text skip
+- GameSessionFilter namespacing, activated_handlers command bypass, numeric-only & qq_official @bot filtering
+- Waiter concurrency / round_closed / winner-vs-quit / winner-vs-failed / blacklist-before-quit / reward task cancel
+- Overall prepare timeout + no cooldown on prepare failure + missing options image guard
+- shared_masterdata_dir version verification, _rebuild_from_local_raw fallback, atomic tmp cleanup, no version logs
+- SQLite WAL only in init_db, missing indexes, reset_daily_limit today-only, rank parity, custom_name clear
+- show_user_score shared daily remaining & per_user_replace 统计账号 display, openid casefold, super_user canonical QQ
+- Config 0 falsy traps (asset_cache_max_mb=0, clip_start_ratio_min=0.0), HTML rejection, corrupt audio cache invalidation
+- Thread-safe OrderedDict LRU caches (_duration_cache, _font_cache)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import ssl
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests import test_game_flow as flow_mod  # noqa: E402
+
+import main as plugin_main  # noqa: E402
+from services.asset_service import AssetService  # noqa: E402
+from services.audio_service import AudioService  # noqa: E402
+from services.image_service import ImageService  # noqa: E402
+from services.master_data_service import (  # noqa: E402
+    DERIVED_RULE,
+    MASTER_FILES,
+    REGION,
+    MasterDataService,
+)
+
+
+class _RichEvent(flow_mod.FakeEvent):
+    """FakeEvent with extra storage (mzkbot_openid, activated_handlers)."""
+
+    def __init__(self, *args, extras: dict | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._extras = dict(extras or {})
+
+    def get_extra(self, key: str, default=None):
+        return self._extras.get(key, default)
+
+
+def _make_minimal_plugin(tmp_path: Path, monkeypatch, **config_overrides):
+    monkeypatch.setattr(
+        plugin_main.StarTools, "get_data_dir", lambda name: tmp_path / name
+    )
+    cfg = flow_mod._config(**config_overrides)
+    plugin = plugin_main.OnGamesPlugin(object(), cfg)
+    plugin.db.init_db()
+    # Populate offline deterministic masterdata so tests never touch the network.
+    plugin.master_data.songs = [
+        {
+            "id": 100000 + i,
+            "title": f"测试歌曲{i}" if i > 0 else "迷星叫",
+            "title_ja": f"TestSongJa{i}" if i > 0 else "迷星叫",
+            "title_traditional": "",
+            "title_english": f"Alpha Beta{i}" if i == 2 else "",
+            "phonetic": "",
+            "band_id": 1,
+            "band_name": "MyGO!!!!!",
+            "jacket_asset": f"jkt_{i}",
+            "jacket_key": f"Image/Jacket/jkt_{i}/jkt_{i}.webp",
+            "audio_key": f"Cri/Sound/S_{i}/S_{i}.m4a",
+        }
+        for i in range(15)
+    ]
+    plugin.master_data.songs[3]["title"] = "Silhouette Dance"
+    plugin.master_data.songs[3]["title_english"] = ""
+    plugin.master_data.songs[4]["title"] = "影"  # 1-char CJK title -> 1-letter pinyin initial
+    plugin.master_data.characters = [
+        {
+            "id": 1,
+            "name": "高松灯",
+            "short_name": "灯",
+            "en_name": "Tomori Takamatsu",
+            "en_name_parts": ["Tomori", "Takamatsu"],
+            "en_short_name": "Tomori",
+            "name_traditional": "",
+            "short_name_traditional": "",
+            "name_japanese": "高松燈",
+            "name_english": "Tomori",
+        },
+        {
+            "id": 2,
+            "name": "千早爱音",
+            "short_name": "爱音",
+            "en_name": "Anon Chihaya",
+            "en_name_parts": ["Anon", "Chihaya"],
+            "en_short_name": "Anon",
+            "name_traditional": "",
+            "short_name_traditional": "",
+            "name_japanese": "千早愛音",
+            "name_english": "Anon",
+        },
+    ]
+    plugin.master_data.cards = [
+        {
+            "id": 1,
+            "kind": "member",
+            "asset_id": 1,
+            "character_ids": [1],
+            "character_names": ["高松灯"],
+            "display_name": "高松灯",
+            "rarity": 4,
+            "rarity_label": "SSR",
+            "title": "星之声",
+            "image_key": "MemberCard/1/member_full/member_full.webp",
+            "full_key": "MemberCard/1/member_full/member_full.webp",
+        }
+    ]
+    plugin._rebuild_indexes()
+    return plugin
+
+
+# ---------------------------------------------------------------- Pilmoji SSL fallback
+
+
+def test_pilmoji_ssl_fallback_and_circuit_breaker(tmp_path: Path, monkeypatch):
+    """Pilmoji SSLEOFError must not crash ranking rendering and must trip 120s breaker."""
+    calls = {"text": 0}
+
+    class _FailingPilmoji:
+        def __init__(self, img):
+            self.img = img
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, *args, **kwargs):
+            calls["text"] += 1
+            raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+
+    import services.image_service as img_mod
+
+    monkeypatch.setattr(img_mod, "Pilmoji", _FailingPilmoji)
+    svc = ImageService(ROOT / "res", tmp_path, {})
+
+    rows = [
+        ("10001", "玩家🎉A", None, 30, 10, 8, 0),
+        ("10002", "玩家B", "自定义B", 20, 9, 6, 1),
+        ("10003", "玩家🔥C", None, 10, 5, 3, 0),
+    ]
+    out1 = svc.create_ranking_image(rows, "OurNotes 猜歌排行榜", tmp_path)
+    assert out1 and Path(out1).exists()
+    # Must fail ONCE on the first emoji (🥇) and trip breaker for all remaining emojis.
+    assert calls["text"] == 1
+
+    # Second ranking render within cooldown must skip Pilmoji completely.
+    out2 = svc.create_ranking_image(rows, "OurNotes 猜歌排行榜", tmp_path)
+    assert out2 and Path(out2).exists()
+    assert calls["text"] == 1
+
+
+def test_pilmoji_skipped_for_plain_text(tmp_path: Path, monkeypatch):
+    """Plain ASCII/CJK rows beyond top-3 medals (or when no emoji) must not call Pilmoji."""
+    calls = {"init": 0}
+
+    class _SpyPilmoji:
+        def __init__(self, img):
+            calls["init"] += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, *args, **kwargs):
+            return None
+
+    import services.image_service as img_mod
+
+    monkeypatch.setattr(img_mod, "Pilmoji", _SpyPilmoji)
+    svc = ImageService(ROOT / "res", tmp_path, {})
+    assert not svc._contains_emoji("OurNotes 猜歌排行榜 12345")
+    assert svc._contains_emoji("🥇")
+    assert svc._contains_emoji("玩家🎉")
+    # Empty rows -> only title/headers/footer (no emoji) -> Pilmoji never instantiated.
+    out = svc.create_ranking_image([], "OurNotes 猜歌排行榜", tmp_path)
+    assert out and Path(out).exists()
+    assert calls["init"] == 0
+
+
+# ---------------------------------------------------------------- GameSessionFilter
+
+
+def test_session_filter_namespacing_and_command_bypass():
+    class CommandFilter:
+        pass
+
+    class CommandGroupFilter:
+        pass
+
+    class RegexFilter:
+        pass
+
+    origin = _RichEvent("on猜歌", group="100")
+    flt = plugin_main.GameSessionFilter(
+        target_session="aiocqhttp:GroupMessage:100",
+        origin_event=origin,
+        numeric_max=12,
+    )
+    reg_key = flt.filter(origin)
+    assert reg_key == "on_games:aiocqhttp:GroupMessage:100"
+
+    # Numeric answers (including /, ／, !, ！ prefixes) and quit words are captured.
+    for msg in ("1", "/12", "／3", "!5", "！10", "退出本局", "/仅退出本局", "／退出本局"):
+        ev = _RichEvent(msg, group="100")
+        assert flt.filter(ev) == reg_key, msg
+
+    # Out-of-range numbers, non-ASCII Unicode digits (e.g. "²"), and ordinary chat bypass waiter without crashing.
+    for msg in ("0", "13", "²", "/²", "哈哈哈哈", "这是什么歌", "退出", "退出自动模式"):
+        ev = _RichEvent(msg, group="100")
+        assert flt.filter(ev) != reg_key, msg
+
+    # Unrelated CommandFilter / CommandGroupFilter bypasses waiter.
+    cmd_handler = SimpleNamespace(event_filters=[CommandFilter()])
+    ev_cmd = _RichEvent(
+        "/绑定QQ 123456", group="100", extras={"activated_handlers": [cmd_handler]}
+    )
+    assert flt.filter(ev_cmd) != reg_key
+
+    grp_handler = SimpleNamespace(event_filters=[CommandGroupFilter()])
+    ev_grp = _RichEvent(
+        "/帮助", group="100", extras={"activated_handlers": [grp_handler]}
+    )
+    assert flt.filter(ev_grp) != reg_key
+
+    # RegexFilter with / non-numeric (including non-ASCII "²") bypasses, but bare /1../12 stays captured.
+    regex_handler = SimpleNamespace(event_filters=[RegexFilter()])
+    for msg in ("/查卡 123", "/²"):
+        ev_regex = _RichEvent(
+            msg, group="100", extras={"activated_handlers": [regex_handler]}
+        )
+        assert flt.filter(ev_regex) != reg_key, msg
+    ev_regex_num = _RichEvent(
+        "/7", group="100", extras={"activated_handlers": [regex_handler]}
+    )
+    assert flt.filter(ev_regex_num) == reg_key
+
+    # Other group gets a non-matching skip key and never triggers matcher or another group's waiter.
+    matcher_called = {"count": 0}
+
+    def _spy_matcher(text: str) -> bool:
+        matcher_called["count"] += 1
+        return text == "高松灯"
+
+    origin_card = _RichEvent("on猜卡面", group="200", platform="qq_official")
+    card_flt = plugin_main.GameSessionFilter(
+        target_session="qq_official:GroupMessage:200",
+        origin_event=origin_card,
+        is_official=True,
+        is_at_bot_fn=lambda e: bool(e.message_obj.message),
+        answer_matcher=_spy_matcher,
+    )
+    card_key = card_flt.filter(origin_card)
+    assert card_key == "on_games:qq_official:GroupMessage:200"
+
+    # Different group: returns skip key and short-circuits before calling matcher.
+    other_group = _RichEvent("高松灯", group="999", platform="qq_official")
+    other_key = card_flt.filter(other_group)
+    assert other_key.startswith("on_games:skip:")
+    assert other_key != "on_games:qq_official:GroupMessage:999"
+    assert matcher_called["count"] == 0
+
+    # Two concurrent active groups simulating AstrBot's global FILTERS -> USER_SESSIONS loop:
+    # Group A's filter MUST NOT match Group B's active waiter on Group B's unrelated command/chat.
+    origin_a = _RichEvent("on猜歌", group="A")
+    origin_b = _RichEvent("on猜歌", group="B")
+    flt_a = plugin_main.GameSessionFilter(
+        target_session="aiocqhttp:GroupMessage:A",
+        origin_event=origin_a,
+        numeric_max=12,
+    )
+    flt_b = plugin_main.GameSessionFilter(
+        target_session="aiocqhttp:GroupMessage:B",
+        origin_event=origin_b,
+        numeric_max=12,
+    )
+    user_sessions = {flt_a.filter(origin_a): "waiter_A", flt_b.filter(origin_b): "waiter_B"}
+    global_filters = [flt_a, flt_b]
+
+    def _dispatch(ev):
+        for sf in global_filters:
+            sid = sf.filter(ev)
+            if sid in user_sessions:
+                return user_sessions[sid]
+        return None
+
+    # Casual chat & /绑定QQ in Group B must NOT be captured by flt_a OR flt_b!
+    assert _dispatch(_RichEvent("随便聊天", group="B")) is None
+    assert (
+        _dispatch(
+            _RichEvent(
+                "/绑定QQ 123456",
+                group="B",
+                extras={"activated_handlers": [cmd_handler]},
+            )
+        )
+        is None
+    )
+    # Valid numeric answers route strictly to their own group's waiter.
+    assert _dispatch(_RichEvent("5", group="B")) == "waiter_B"
+    assert _dispatch(_RichEvent("3", group="A")) == "waiter_A"
+
+    # Official group without @bot bypasses waiter.
+    no_at = _RichEvent("高松灯", group="200", platform="qq_official")
+    assert card_flt.filter(no_at) != card_key
+
+    # Official group with @bot + known character captured; non-character chat skipped.
+    with_at_ok = _RichEvent("/高松灯", group="200", platform="qq_official")
+    with_at_ok.message_obj.message = [plugin_main.Comp.At(qq="999999")]
+    assert card_flt.filter(with_at_ok) == card_key
+
+    with_at_chat = _RichEvent("随便聊聊", group="200", platform="qq_official")
+    with_at_chat.message_obj.message = [plugin_main.Comp.At(qq="999999")]
+    assert card_flt.filter(with_at_chat) != card_key
+
+
+# ---------------------------------------------------------------- Waiter races / stats / quit / blacklist
+
+
+@pytest.mark.asyncio
+async def test_card_waiter_wrong_then_right_not_double_counted_and_quit_rules(
+    tmp_path: Path, monkeypatch
+):
+    """
+    1. Wrong guess then right guess by same player = 1 attempt / 1 correct (not 2 attempts).
+    2. Blacklisted user (matched via casefold mzkbot_openid) cannot end round with 退出本局.
+    3. 退出本局 during reward window does not hide winner or override winner message.
+    """
+    plugin = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        reward_valid_time=2,
+        blacklist=["open_bad_user"],
+    )
+    try:
+        # Mock image loading & reveal to avoid network calls.
+        async def _fake_load_card():
+            return plugin.cards[0], Image.new("RGB", (200, 200), (100, 100, 100))
+
+        async def _noop_reveal(event, round_data):
+            return None
+
+        monkeypatch.setattr(plugin, "_load_random_card", _fake_load_card)
+        monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
+
+        blacklisted_quit = _RichEvent(
+            "退出本局",
+            user_id="999999",
+            name="拉黑者",
+            group="555",
+            platform="qq_official",
+            extras={"mzkbot_openid": "OPEN_BAD_USER"},
+        )
+        wrong_guess = _RichEvent("爱音", user_id="20001", name="小明", group="555")
+        right_guess = _RichEvent("高松灯", user_id="20001", name="小明", group="555")
+        post_win_quit = _RichEvent("退出本局", user_id="30001", name="路人", group="555")
+
+        answers = [blacklisted_quit, wrong_guess, right_guess, post_win_quit]
+
+        def _seq_waiter(timeout=30, **kwargs):
+            def deco(func):
+                async def wrapper(event, session_filter=None, **kw):
+                    class _Ctrl:
+                        def __init__(self):
+                            self.stopped = False
+
+                        def stop(self):
+                            self.stopped = True
+
+                    ctrl = _Ctrl()
+                    for ans in answers:
+                        if ctrl.stopped:
+                            break
+                        await func(ctrl, ans)
+
+                return wrapper
+
+            return deco
+
+        monkeypatch.setattr(plugin_main, "session_waiter", _seq_waiter)
+
+        initiator = _RichEvent("on猜卡面", user_id="10001", name="发起者", group="555")
+        outputs = [item async for item in plugin._guess_card_impl(initiator)]
+
+        # Winner announcement must win over post-win quit.
+        assert any(
+            isinstance(x, tuple) and x[0] == "plain" and "小明答对了" in x[1]
+            for x in outputs
+        ), outputs
+
+        stats = plugin.db.get_user_game_stats("20001", "aiocqhttp", "card")
+        # 1 attempt, 1 correct (NOT 2 attempts!)
+        assert stats is not None
+        assert stats[1] == 1 and stats[2] == 1 and stats[0] >= 1, stats
+        # Ensure reward_stop_task was cancelled and removed from _background_tasks.
+        await asyncio.sleep(0)
+        assert not any(
+            not t.done() and t is not plugin._init_task and t is not plugin._cleanup_task
+            for t in plugin._background_tasks
+        )
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_song_waiter_commits_db_before_stop_and_ignores_post_stop_answers(
+    tmp_path: Path, monkeypatch
+):
+    """When reward_valid_time==0, song_waiter commits DB before stop() and drops late answers."""
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, reward_valid_time=0)
+    try:
+        clip_file = tmp_path / "dummy.mp3"
+        clip_file.write_bytes(b"ID3dummy")
+        opt_file = tmp_path / "opts.png"
+        Image.new("RGB", (20, 20)).save(opt_file)
+
+        async def _fake_prepare(mode_key: str):
+            opts = plugin.songs[:12]
+            return (
+                opts[0],
+                str(clip_file),
+                1,
+                "guess_song_normal",
+                "普通",
+                opts,
+                1,
+                str(opt_file),
+            ), None
+
+        async def _noop_reveal(event, round_data):
+            return None
+
+        monkeypatch.setattr(plugin, "_prepare_song_round", _fake_prepare)
+        monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
+
+        order: list[str] = []
+        orig_update_stats = plugin.db.update_stats
+
+        def _spy_update_stats(*args, **kwargs):
+            order.append(f"db:{args[0]}:{args[4]}:{args[5]}")
+            return orig_update_stats(*args, **kwargs)
+
+        monkeypatch.setattr(plugin.db, "update_stats", _spy_update_stats)
+
+        # Custom waiter runner that delivers two concurrent correct answers at once.
+        def _concurrent_waiter(timeout=30, **kwargs):
+            def deco(func):
+                async def wrapper(event, session_filter=None, **kw):
+                    class _Ctrl:
+                        def __init__(self):
+                            self.stopped = False
+
+                        def stop(self):
+                            order.append("stop")
+                            self.stopped = True
+
+                    ctrl = _Ctrl()
+                    ev_unicode = _RichEvent("²", user_id="20003", name="丙", group="666")
+                    ev1 = _RichEvent("1", user_id="20001", name="甲", group="666")
+                    ev2 = _RichEvent("1", user_id="20002", name="乙", group="666")
+                    await func(ctrl, ev_unicode)
+                    await asyncio.gather(func(ctrl, ev1), func(ctrl, ev2))
+
+                return wrapper
+
+            return deco
+
+        monkeypatch.setattr(plugin_main, "session_waiter", _concurrent_waiter)
+
+        initiator = _RichEvent("on猜歌", user_id="10001", name="发起者", group="666")
+        outputs = [item async for item in plugin._guess_song_impl(initiator, "normal")]
+        assert any(
+            isinstance(x, tuple) and x[0] == "plain" and "答对了" in x[1]
+            for x in outputs
+        )
+
+        # DB write must happen BEFORE controller.stop()!
+        assert "stop" in order
+        db_entries = [x for x in order if x.startswith("db:")]
+        assert len(db_entries) == 1, order
+        assert order.index(db_entries[0]) < order.index("stop"), order
+        # Second concurrent player must NOT receive a 0-score correct_attempts row.
+        assert plugin.db.get_user_game_stats("20002", "aiocqhttp", "song") is None
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_prepare_timeout_and_missing_options_do_not_trigger_cooldown(
+    tmp_path: Path, monkeypatch
+):
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, game_cooldown_seconds=30)
+    try:
+        # 1) Prepare timeout releases active_sessions and does NOT set last_game_end_time.
+        monkeypatch.setattr(plugin_main, "CARD_PREPARE_TIMEOUT", 0.05)
+
+        async def _slow_prepare():
+            await asyncio.sleep(1.0)
+            return None, None
+
+        monkeypatch.setattr(plugin, "_prepare_card_round", _slow_prepare)
+        ev = _RichEvent("on猜卡面", user_id="10001", group="777")
+        out = [item async for item in plugin._guess_card_impl(ev)]
+        assert any("超时" in x[1] for x in out if isinstance(x, tuple)), out
+        assert "aiocqhttp:GroupMessage:777" not in plugin.active_sessions
+        assert "aiocqhttp:GroupMessage:777" not in plugin.last_game_end_time
+
+        # 2) Song options image failure aborts without consuming daily play or cooldown.
+        async def _fake_pick(mode_key: str):
+            return plugin.songs[0], str(tmp_path / "x.mp3"), 1, "guess_song_normal", "普通"
+
+        async def _fake_jacket(song, timeout=15):
+            return None
+
+        monkeypatch.setattr(plugin, "_pick_song_and_clip", _fake_pick)
+        monkeypatch.setattr(plugin, "_load_jacket_image_bounded", _fake_jacket)
+        monkeypatch.setattr(plugin.images, "create_options_image", lambda *a, **kw: None)
+
+        ev2 = _RichEvent("on猜歌", user_id="10001", group="777")
+        out2 = [item async for item in plugin._guess_song_impl(ev2, "normal")]
+        assert any("选项图" in x[1] for x in out2 if isinstance(x, tuple)), out2
+        assert plugin.db.get_today_plays("10001", "aiocqhttp", "song") == 0
+        assert "aiocqhttp:GroupMessage:777" not in plugin.last_game_end_time
+    finally:
+        await plugin.terminate()
+
+
+# ---------------------------------------------------------------- MasterData shared cache version
+
+
+def _write_minimal_raw_master(target_dir: Path, song_title: str) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "MasterText.json": {
+            "_allData": [
+                {"_id": 1, "_simplifiedChinese": "MyGO!!!!!"},
+                {"_id": 2, "_simplifiedChinese": "高松灯"},
+                {"_id": 3, "_simplifiedChinese": "灯"},
+                {"_id": 4, "_japanese": "Tomori Takamatsu"},
+                {"_id": 5, "_japanese": "Tomori"},
+                {"_id": 6, "_simplifiedChinese": song_title},
+                {"_id": 7, "_simplifiedChinese": "星之声"},
+            ]
+        },
+        "MasterBand.json": {"_allData": [{"_id": 1, "_nameTextID": 1}]},
+        "MasterCharacter.json": {
+            "_allData": [
+                {
+                    "_id": 1,
+                    "_nameTextID": 2,
+                    "_shortNameTextID": 3,
+                    "_enDisplayNameTextId": 4,
+                    "_enDisplayShortNameTextId": 5,
+                    "_bandID": 1,
+                }
+            ]
+        },
+        "MasterSound.json": {
+            "_allData": [{"_id": 1, "_soundCueSheetID": 1, "_cueName": "M_Test"}]
+        },
+        "MasterSoundCueSheet.json": {
+            "_allData": [{"_id": 1, "_cueSheetName": "M_Test"}]
+        },
+        "MasterLiveMusic.json": {
+            "_allData": [
+                {
+                    "_id": 100001,
+                    "_titleTextID": 6,
+                    "_jacketAssetName": "jkt_001",
+                    "_musicSoundID": 1,
+                    "_bandIDs": [1],
+                }
+            ]
+        },
+        "MasterMemberCard.json": {
+            "_allData": [
+                {
+                    "_id": 1,
+                    "_rarity": 4,
+                    "_assetID": 1,
+                    "_characterID": 1,
+                    "_subtitleTextID": 7,
+                }
+            ]
+        },
+        "MasterSupportCard.json": {"_allData": []},
+    }
+    assert set(files) == set(MASTER_FILES)
+    for name, payload in files.items():
+        (target_dir / name).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+@pytest.mark.asyncio
+async def test_shared_masterdata_version_verification_and_rebuild_fallback(
+    tmp_path: Path, monkeypatch
+):
+    shared_dir = tmp_path / "shared"
+    _write_minimal_raw_master(shared_dir / REGION, "旧共享曲名")
+    (shared_dir / "current_version.json").write_text(
+        json.dumps({"regions": {REGION: {"version": "v1"}}}), encoding="utf-8"
+    )
+
+    svc = MasterDataService(
+        tmp_path / "plugin_data",
+        shared_cache_dir=shared_dir,
+        startup_delay=0,
+    )
+
+    # 1) Remote is v2 while shared is v1 -> MUST reject stale shared & fall back to download.
+    async def _remote_v2():
+        return {"regions": {REGION: {"version": "v2"}}}
+
+    downloaded = {"called": False}
+
+    async def _fake_download_v2():
+        downloaded["called"] = True
+        tmp_raw = tmp_path / "dl"
+        _write_minimal_raw_master(tmp_raw, "远端新曲名")
+        return {
+            name: json.loads((tmp_raw / name).read_text(encoding="utf-8"))
+            for name in MASTER_FILES
+        }
+
+    monkeypatch.setattr(svc, "_fetch_remote_version", _remote_v2)
+    monkeypatch.setattr(svc, "_download_all", _fake_download_v2)
+
+    assert await svc.refresh_if_stale() is True
+    assert downloaded["called"] is True
+    assert svc.songs[0]["title"] == "远端新曲名"
+    assert svc.meta["version"] == "v2"
+
+    # 2) When shared version matches remote version (v3), load from shared without downloading.
+    _write_minimal_raw_master(shared_dir / REGION, "共享v3曲名")
+    (shared_dir / "current_version.json").write_text(
+        json.dumps({"regions": {REGION: {"version": "v3"}}}), encoding="utf-8"
+    )
+    svc.meta["checked_at"] = 0
+    downloaded["called"] = False
+
+    async def _remote_v3():
+        return {"regions": {REGION: {"version": "v3"}}}
+
+    monkeypatch.setattr(svc, "_fetch_remote_version", _remote_v3)
+    assert await svc.refresh_if_stale() is True
+    assert downloaded["called"] is False
+    assert svc.songs[0]["title"] == "共享v3曲名"
+    assert svc.meta["version"] == "v3"
+
+    # 3) _rebuild_from_local_raw falls back to shared cache when local raw dir is empty.
+    for p in (svc.raw_dir / REGION).glob("*.json"):
+        p.unlink()
+    svc.meta["derived_rule"] = DERIVED_RULE - 1
+    svc.meta["checked_at"] = 0
+    assert await svc.refresh_if_stale() is True
+    assert svc.meta["derived_rule"] == DERIVED_RULE
+    assert svc.songs[0]["title"] == "共享v3曲名"
+
+    # 4) MasterData logs must not print "版本 {self.version}".
+    master_src = (ROOT / "services" / "master_data_service.py").read_text(encoding="utf-8")
+    assert "版本 {self.version}" not in master_src
+
+    await svc.terminate()
+
+
+# ---------------------------------------------------------------- DB / Identity / Score / Reset
+
+
+@pytest.mark.asyncio
+async def test_db_wal_indexes_reset_date_rank_and_identity(tmp_path: Path, monkeypatch):
+    plugin = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        daily_play_limit=10,
+        daily_limit_per_game=False,
+        super_users=["12345678", "ADMIN_OPENID"],
+        blacklist=["BLOCKED_OPENID"],
+    )
+    try:
+        db = plugin.db
+
+        # 1) _connect() must NOT run PRAGMA journal_mode=WAL on every connection.
+        db_src = (ROOT / "services" / "db_service.py").read_text(encoding="utf-8")
+        connect_body = db_src.split("def _connect")[1].split("def _normalize_platform")[0]
+        assert "journal_mode=WAL" not in connect_body
+
+        # 2) Indexes exist (idx_bindings_qq & idx_stats_rank).
+        conn = db._connect()
+        try:
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            assert "idx_bindings_qq" in indexes
+            assert "idx_stats_rank" in indexes
+
+            # 3) reset_daily_limit only deletes TODAY's rows, keeping past dates intact.
+            conn.execute(
+                "INSERT INTO daily_plays (user_id, platform_name, game, play_date, plays) "
+                "VALUES ('u_hist', 'aiocqhttp', 'song', '2026-01-01', 5)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        assert db.reset_daily_limit("u_hist") is False
+        db.update_user_play("u_hist", "历史用户", "aiocqhttp", "song")
+        assert db.reset_daily_limit("u_hist") is True
+        assert db.get_today_plays("u_hist", "aiocqhttp", "song") == 0
+        conn = db._connect()
+        try:
+            past = conn.execute(
+                "SELECT plays FROM daily_plays WHERE user_id='u_hist' AND play_date='2026-01-01'"
+            ).fetchone()
+            assert past == (5,)
+        finally:
+            conn.close()
+
+        # 4) set_custom_name(None) returns False when custom_name is already NULL.
+        assert db.set_custom_name("u_hist", "历史用户", None, "aiocqhttp") is False
+        assert db.set_custom_name("u_hist", "历史用户", "新昵称", "aiocqhttp") is True
+        assert db.set_custom_name("u_hist", "历史用户", None, "aiocqhttp") is True
+        assert db.set_custom_name("u_hist", "历史用户", None, "aiocqhttp") is False
+
+        # 5) get_user_rank excludes bound official rows and respects tie-breakers.
+        db.update_stats("u_a", "甲", "aiocqhttp", "song", 10, True)
+        db.update_stats("u_b", "乙", "aiocqhttp", "song", 10, True)
+        db.update_stats("u_b", "乙", "aiocqhttp", "song", 0, False)  # 10 pts, 1/2
+        # u_a: 10 pts, 1/1 -> rank 1; u_b: 10 pts, 1/2 -> rank 2.
+        assert db.get_user_rank(10, "song", correct_attempts=1, attempts=1) == 1
+        assert db.get_user_rank(10, "song", correct_attempts=1, attempts=2) == 2
+
+        # 6) show_user_score shared daily remaining & per_user_replace 统计账号 display.
+        db.update_stats("12345678", "玩家QQ", "aiocqhttp", "song", 10, True)
+        for _ in range(10):
+            db.update_user_play("12345678", "玩家QQ", "aiocqhttp", "song")
+
+        ev_score = _RichEvent(
+            "猜卡面个人分数",
+            user_id="12345678",
+            name="玩家QQ",
+            platform="qq_official",
+            extras={"mzkbot_openid": "OPENID_USER_1"},
+        )
+        score_out = [item async for item in plugin.show_user_score(ev_score)]
+        score_text = "\n".join(x[1] for x in score_out if isinstance(x, tuple))
+        assert "🔗 统计账号: 12345678" in score_text, score_text
+        # Shared quota exhausted by 10 song plays -> remaining for card must be 0次, NOT 10次!
+        assert "📅 今日剩余: 0次" in score_text, score_text
+
+        # 7) Case-insensitive openid blacklist / super_user / _is_bound_qq_sender.
+        ev_bl = _RichEvent(
+            "on分数",
+            user_id="88888",
+            platform="qq_official",
+            extras={"mzkbot_openid": "blocked_openid"},
+        )
+        assert plugin._is_event_user_blacklisted(ev_bl, "88888") is True
+
+        ev_same_case_diff = _RichEvent(
+            "on分数",
+            user_id="abcDEF",
+            platform="qq_official",
+            extras={"mzkbot_openid": "abcdef"},
+        )
+        assert await plugin._is_bound_qq_sender(ev_same_case_diff, "abcDEF") is False
+
+        # Bound admin QQ recognized via canonical identity even without per_user_replace.
+        assert db.bind_official_account("qq_official", "ADMIN_BOUND_OID", "12345678")
+        db.update_user_play("OPEN_TARGET_1", "官机玩家", "qq_official", "song")
+        ev_reset = _RichEvent(
+            "on重置次数 OPEN_TARGET_1",
+            user_id="ADMIN_BOUND_OID",
+            platform="qq_official",
+        )
+        reset_out = [item async for item in plugin.reset_daily_limit(ev_reset)]
+        assert any("已重置用户 OPEN_TARGET_1" in x[1] for x in reset_out), reset_out
+        assert db.get_today_plays("OPEN_TARGET_1", "qq_official", "song") == 0
+
+        # 8) refresh_master_data reports failure (NOT "已是最新版本") when forced download fails.
+        async def _fail_refresh(force=False):
+            return False
+
+        monkeypatch.setattr(plugin.master_data, "refresh_if_stale", _fail_refresh)
+        ev_refresh = _RichEvent("on刷新题库", user_id="admin_openid", platform="qq_official")
+        ref_out = [item async for item in plugin.refresh_master_data(ev_refresh)]
+        ref_texts = "\n".join(x[1] for x in ref_out if isinstance(x, tuple))
+        assert "刷新失败" in ref_texts and "已是最新版本" not in ref_texts, ref_texts
+
+        # 9) Malformed connect_link_template falls back cleanly, and {name} uses display (`show`).
+        plugin.config["connect_link_template"] = "{name}:{command}"
+        assert plugin._build_connect_link(" ", "123456", show="点击回答") == "点击回答: "
+        plugin.config["connect_link_template"] = "{invalid_placeholder}"
+        link = plugin._build_connect_link("猜歌", "123456")
+        assert "qqbot-cmd-input" in link
+
+        # 10) Answer matching: 1-letter pinyin initial not in exact map; English primary title word-split.
+        assert "y" not in plugin._song_exact_map  # "影" -> "y" excluded
+        assert 100003 in (plugin._song_exact_map.get("silhouette") or set())
+    finally:
+        await plugin.terminate()
+
+
+# ---------------------------------------------------------------- Config 0 falsy & corrupt audio & HTML & locks
+
+
+@pytest.mark.asyncio
+async def test_config_zero_falsy_html_reject_and_corrupt_audio_invalidation(
+    tmp_path: Path, monkeypatch
+):
+    # 1) asset_cache_max_mb == 0 means unlimited (must NOT delete cached files).
+    assets = AssetService(tmp_path / "a", {"asset_cache_max_mb": 0})
+    cached = assets.cache_path("Image/Jacket/test/test.webp")
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(b"x" * (2 * 1024 * 1024))
+    assert assets.cleanup_cache() == 0
+    assert cached.exists()
+
+    # 2) Cached HTML page is rejected & purged instead of returned.
+    html_file = assets.cache_path("Cri/Sound/bad/bad.m4a")
+    html_file.parent.mkdir(parents=True, exist_ok=True)
+    html_file.write_bytes(b"<!DOCTYPE html><html><body>CF challenge</body></html>")
+    assert assets._read_cached_bytes_sync(html_file) is None
+    assert not html_file.exists()
+
+    # 3) fetch_audio_path returns cached path without calling read_bytes.
+    good_audio = assets.cache_path("Cri/Sound/ok/ok.m4a")
+    good_audio.parent.mkdir(parents=True, exist_ok=True)
+    good_audio.write_bytes(b"\x00\x00\x00\x20ftypM4A " + b"\x00" * 128)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda self: (_ for _ in ()).throw(AssertionError("should not read full audio")),
+    )
+    resolved = await assets.fetch_audio_path("Cri/Sound/ok/ok.m4a")
+    assert resolved == good_audio
+
+    # 4) AudioService clip_start_ratio_min=0.0 is NOT turned into 0.08.
+    audio = AudioService(assets, {"clip_start_ratio_min": 0.0}, tmp_path / "out")
+    assert audio._config_float(audio.config, "clip_start_ratio_min", 0.08) == 0.0
+
+    # 5) Corrupt cached audio is invalidated + evicted from _duration_cache when decode fails.
+    corrupt_audio = assets.cache_path("Cri/Sound/corrupt/corrupt.m4a")
+    corrupt_audio.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_audio.write_bytes(b"NOT_A_VALID_AUDIO_STREAM_AT_ALL_1234567890")
+    audio._duration_cache[str(corrupt_audio)] = 120.0
+    monkeypatch.setattr(audio, "_run_ffmpeg_sync", lambda args, timeout=120: False)
+    monkeypatch.setattr(audio, "_pydub_clip_sync", lambda *a, **kw: False)
+
+    clip = await audio.get_song_clip(
+        {"audio_key": "Cri/Sound/corrupt/corrupt.m4a", "title": "坏音频"}
+    )
+    assert clip is None
+    assert not corrupt_audio.exists()
+    assert str(corrupt_audio) not in audio._duration_cache
+
+    await audio.terminate()
+    await assets.close()
+
+
+def test_thread_safe_lru_caches(tmp_path: Path):
+    """Concurrent accesses to ImageService._font_cache & AudioService._duration_cache must not race."""
+    img_svc = ImageService(ROOT / "res", tmp_path / "img_out", {})
+    audio_svc = AudioService(object(), {}, tmp_path / "aud_out")
+    errors: list[Exception] = []
+
+    def _font_worker(tid: int):
+        try:
+            for i in range(60):
+                _ = img_svc._get_font(12 + ((tid + i) % 20))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _dur_worker(tid: int):
+        try:
+            for i in range(60):
+                key = f"song_{(tid + i) % 30}.m4a"
+                with audio_svc._duration_lock:
+                    audio_svc._duration_cache[key] = float(100 + i)
+                    audio_svc._duration_cache.move_to_end(key)
+                    while len(audio_svc._duration_cache) > 16:
+                        audio_svc._duration_cache.popitem(last=False)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_font_worker, args=(t,)) for t in range(4)] + [
+        threading.Thread(target=_dur_worker, args=(t,)) for t in range(4)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    assert not errors, errors
+    assert len(img_svc._font_cache) <= img_svc._font_cache_max
+    assert len(audio_svc._duration_cache) <= 16

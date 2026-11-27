@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional
+from typing import Callable, ClassVar, Optional
 from urllib.parse import quote
 
 from astrbot.api import logger
@@ -97,8 +97,14 @@ except ImportError:  # 以脚本方式加载（单测）时
 PLUGIN_NAME = "astrbot_plugin_on_games"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "OurNotes/MoeNotes 猜歌、猜卡面、猜曲绘三合一娱乐插件"
-PLUGIN_VERSION = "1.0.6"
+PLUGIN_VERSION = "1.0.7"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_on_games"
+
+# 开局准备阶段总超时与答案揭示图超时（秒），防止慢源长时间锁死群会话
+SONG_PREPARE_TIMEOUT = 90
+CARD_PREPARE_TIMEOUT = 60
+JACKET_PREPARE_TIMEOUT = 60
+REVEAL_IMAGE_TIMEOUT = 20
 
 GAME_SONG = "song"
 GAME_CARD = "card"
@@ -135,7 +141,7 @@ def _normalize_answer(text: str) -> str:
     value = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
     value = value.lstrip("!！")
     value = re.sub(
-        r"[\s\-_·・,，.。!！?？'\"“”‘’()（）\[\]【】<>《》~～:：;；/\\|]+",
+        r"[\s\-_·・,，.。!！?？'\"“”‘’()（）\[\]【】<>《》「」『』~～:：;；/\\|]+",
         "",
         value,
     )
@@ -174,34 +180,117 @@ _CJK_NAME_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
 
 
 class GameSessionFilter(SessionFilter):
-    """只接收同一会话（群/私聊）中的消息。
+    """只接收同一会话（群/私聊）中属于本轮游戏的有效作答或退出控制消息。
 
-    AstrBot 4.30 的 SessionFilter 只能决定「会话键」：命中 waiter 的事件一定会被
-    stop_event 吞掉。这里给明显不是答案的消息换一个独立会话键（会话键 + 发送者），
-    让超长文本（不可能是曲名/角色名）继续走正常处理，避免被对局吞掉。
-    "/" 开头的消息不跳过：各插件都支持用 / 前缀作答（/miku、/123），
-    区分「指令」与「斜杠答案」需要 AstrBot 的指令表，当前版本拿不到。
+    1. 使用独立插件命名空间 `on_games:` 避免与其他插件共享进程全局 USER_SESSIONS 键冲突。
+    2. AstrBot 4.30 的 WakingCheckStage 会在 SessionWaiter 之前计算 `activated_handlers`：
+       若消息命中其它插件的 CommandFilter / CommandGroupFilter（或非纯数字答案的斜杠
+       RegexFilter），返回 skip 键放行，避免吞掉无关指令。
+    3. 结合各游戏的候选判定（猜歌仅 1..N、猜卡面仅已知角色、猜曲绘仅候选曲名）与官机
+       @bot 校验，让无关群聊消息与其它插件指令正常通过。
     """
 
-    CONTROL_WORDS = {"退出", "退出本局", "仅退出本局", "退出自动模式"}
-    MAX_ANSWER_LEN = 60
+    SESSION_PREFIX: ClassVar[str] = "on_games"
+    CONTROL_WORDS: ClassVar[frozenset[str]] = frozenset({"退出本局", "仅退出本局"})
+    MAX_ANSWER_LEN: ClassVar[int] = 60
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        target_session: Optional[str] = None,
+        origin_event: Optional[AstrMessageEvent] = None,
+        is_official: bool = False,
+        is_at_bot_fn: Optional[Callable[[AstrMessageEvent], bool]] = None,
+        answer_matcher: Optional[Callable[[str], bool]] = None,
+        numeric_max: Optional[int] = None,
+    ) -> None:
         self._registered = False
+        self._target_session = target_session
+        self._origin_event = origin_event
+        self._is_official = is_official
+        self._is_at_bot_fn = is_at_bot_fn
+        self._answer_matcher = answer_matcher
+        self._numeric_max = numeric_max
+
+    @staticmethod
+    def _has_unrelated_command_handler(
+        event: AstrMessageEvent, raw_text: str, stripped: str
+    ) -> bool:
+        getter = getattr(event, "get_extra", None)
+        if not callable(getter):
+            return False
+        try:
+            handlers = getter("activated_handlers")
+        except Exception:
+            return False
+        if not handlers:
+            return False
+        is_slash_text = raw_text.startswith(("/", "／"))
+        is_bare_numeric_answer = (
+            stripped.isascii() and stripped.isdigit() and 1 <= int(stripped) <= 12
+        )
+        for handler in handlers:
+            filters = getattr(handler, "event_filters", None) or ()
+            for flt in filters:
+                cls_name = type(flt).__name__
+                if cls_name in ("CommandFilter", "CommandGroupFilter"):
+                    return True
+                if (
+                    cls_name == "RegexFilter"
+                    and is_slash_text
+                    and not is_bare_numeric_answer
+                ):
+                    return True
+        return False
 
     def filter(self, event: AstrMessageEvent) -> str:
         base = _normalized_session_id(event)
-        if not self._registered:
+        namespaced = f"{self.SESSION_PREFIX}:{base}"
+        if not self._registered or (
+            self._origin_event is not None and event is self._origin_event
+        ):
             self._registered = True
-            return base
+            if self._target_session is None:
+                self._target_session = base
+            return namespaced
 
-        text = (event.message_str or "").strip()
-        stripped = text[1:].strip() if text.startswith("/") else text
+        # AstrBot 会遍历全局 FILTERS 并用返回值查 USER_SESSIONS：
+        # 非本局会话必须返回不命中的 skip 键，防止误触发另一并发群的对局等待器。
+        if self._target_session is not None and base != self._target_session:
+            return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        if (
+            self._is_official
+            and self._is_at_bot_fn is not None
+            and not self._is_at_bot_fn(event)
+        ):
+            return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        raw_text = (event.message_str or "").strip()
+        stripped = _strip_command_prefix(raw_text)
         if stripped in self.CONTROL_WORDS:
-            return base
-        if len(stripped) > self.MAX_ANSWER_LEN:
-            return f"{base}|skip|{event.get_sender_id()}"
-        return base
+            return namespaced
+
+        if self._has_unrelated_command_handler(event, raw_text, stripped):
+            return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        if not stripped or len(stripped) > self.MAX_ANSWER_LEN:
+            return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        if self._numeric_max is not None:
+            if (
+                stripped.isascii()
+                and stripped.isdigit()
+                and 1 <= int(stripped) <= self._numeric_max
+            ):
+                return namespaced
+            return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        if self._answer_matcher is not None:
+            if not self._answer_matcher(stripped):
+                return f"{self.SESSION_PREFIX}:skip:{id(event)}"
+
+        return namespaced
 
 
 @dataclass
@@ -246,7 +335,7 @@ class OnGamesPlugin(Star):  # type: ignore
         self.master_data = MasterDataService(
             self.data_dir,
             update_interval_hours=int(config.get("update_interval_hours", 24) or 24),
-            request_timeout=int(config.get("request_timeout", 90) or 90),
+            request_timeout=int(config.get("request_timeout", 60) or 60),
             retries=int(config.get("download_retries", 3) or 3),
             shared_cache_dir=config.get("shared_masterdata_dir"),
         )
@@ -367,17 +456,43 @@ class OnGamesPlugin(Star):  # type: ignore
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 初始化失败: {exc}", exc_info=True)
 
+    def _prune_session_maps(self) -> None:
+        """定期回收空闲会话锁与过期冷却记录，防止长期运行字典无界增长。"""
+        idle_locks = [
+            sid
+            for sid, lock in list(self.session_locks.items())
+            if sid not in self.active_sessions and not lock.locked()
+        ]
+        for sid in idle_locks:
+            self.session_locks.pop(sid, None)
+
+        cooldown = max(60, int(self.config.get("game_cooldown_seconds", 10) or 0) * 2)
+        now = time.time()
+        expired = [
+            sid
+            for sid, ts in list(self.last_game_end_time.items())
+            if sid not in self.active_sessions and now - ts > cooldown
+        ]
+        for sid in expired:
+            self.last_game_end_time.pop(sid, None)
+
     async def _periodic_cleanup(self) -> None:
         while not self._stopping:
             await asyncio.sleep(3600)
+            if self._stopping:
+                break
             try:
-                self.assets.cleanup_output(self.output_dir)
-                self.audio.cleanup_output()
+                await asyncio.to_thread(self.assets.cleanup_output, self.output_dir)
+                await asyncio.to_thread(self.audio.cleanup_output)
                 await asyncio.to_thread(self.assets.cleanup_cache)
+                self._prune_session_maps()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[OurNotes] 周期清理失败: {exc}")
 
     async def init(self) -> None:
+        self._stopping = False
         if self._init_task is None:
             self._init_task = self._track_task(asyncio.create_task(self._initialize()))
         if self._cleanup_task is None:
@@ -438,8 +553,14 @@ class OnGamesPlugin(Star):  # type: ignore
             initials = "".join(lazy_pinyin(title, style=Style.FIRST_LETTER))
         except Exception:
             return set()
-        variants = {_normalize_answer(full), _normalize_answer(initials)}
-        variants.discard("")
+        variants: set[str] = set()
+        norm_full = _normalize_answer(full)
+        if len(norm_full) >= 2:
+            variants.add(norm_full)
+        # 1-2 字母首字母容易在日常群聊中误命中（如 ok/s），仅保留 3 字母以上。
+        norm_initials = _normalize_answer(initials)
+        if len(norm_initials) >= 3:
+            variants.add(norm_initials)
         return variants
 
     def _rebuild_indexes(self) -> None:
@@ -452,8 +573,6 @@ class OnGamesPlugin(Star):  # type: ignore
         self.songs = [
             s for s in songs if s.get("jacket_key") and s.get("audio_key")
         ] or list(songs)
-        for song in self.songs:
-            song.setdefault("en_name_parts", [])
         # 猜卡面卡池只保留 SR 以上；对旧版派生数据再做一次兜底过滤。
         self.cards = [
             c
@@ -497,9 +616,9 @@ class OnGamesPlugin(Star):  # type: ignore
         self._character_alias_map = alias_map
 
         # 歌曲：官方各语言标题 + 假名读音 + 拼音（可选）。
-        # 英文标题按空格/连字符拆分成单词，玩家答其中任何一个英文单词也算对。
-        self._song_exact_map = {}
-        self._song_search_names = {}
+        # 英文标题按空格/连字符拆分成单词（含主标题本身为英文、title_english 被去重置空的情形）。
+        song_exact_map: dict[str, set[int]] = {}
+        song_search_names: dict[int, list[str]] = {}
         for song in self.songs:
             names = {
                 song.get("title"),
@@ -508,19 +627,26 @@ class OnGamesPlugin(Star):  # type: ignore
                 song.get("title_english"),
                 song.get("phonetic"),
             }
-            english = song.get("title_english") or ""
-            if english:
+            english_sources = [song.get("title_english") or ""]
+            primary_title = str(song.get("title") or "")
+            if not english_sources[0] and primary_title and not _CJK_NAME_PATTERN.search(primary_title):
+                english_sources.append(primary_title)
+            for english in english_sources:
+                if not english:
+                    continue
                 names.update(
                     part.strip()
                     for part in re.split(r"[\s\-–—:：]+", english)
-                    if len(part.strip()) >= 4
+                    if len(part.strip()) >= 4 and re.fullmatch(r"[A-Za-z0-9']+", part.strip())
                 )
             names |= self._pinyin_variants(song.get("title") or "")
             normalized = {_normalize_answer(n) for n in names if n}
             normalized.discard("")
-            self._song_search_names[song["id"]] = sorted(normalized)
+            song_search_names[song["id"]] = sorted(normalized)
             for name in normalized:
-                self._song_exact_map.setdefault(name, set()).add(song["id"])
+                song_exact_map.setdefault(name, set()).add(song["id"])
+        self._song_exact_map = song_exact_map
+        self._song_search_names = song_search_names
 
         self._data_ready = bool(self.songs and self.cards and self.characters)
         logger.info(
@@ -544,34 +670,39 @@ class OnGamesPlugin(Star):  # type: ignore
             return shorter / max(1, longer)
         return SequenceMatcher(None, a, b).ratio()
 
-    def _match_song_text(self, text: str) -> tuple[set[int], Optional[int], float]:
-        """返回 (精确命中的歌曲集合, 最佳模糊匹配歌曲, 相似度)。"""
+    def _match_song_text(self, text: str) -> tuple[set[int], set[int], float]:
+        """返回 (精确命中的歌曲集合, 最佳模糊匹配歌曲集合, 相似度)。"""
         key = _normalize_answer(text)
         if not key:
-            return set(), None, 0.0
+            return set(), set(), 0.0
         exact = self._song_exact_map.get(key)
         if exact:
-            return set(exact), None, 1.0
+            return set(exact), set(), 1.0
 
-        best_id: Optional[int] = None
+        best_ids: set[int] = set()
         best_score = 0.0
         for song_id, names in self._song_search_names.items():
+            song_best = 0.0
             for name in names:
                 score = self._similarity(key, name)
-                if score > best_score:
-                    best_score = score
-                    best_id = song_id
-        return set(), best_id, best_score
+                if score > song_best:
+                    song_best = score
+            if song_best > best_score + 1e-9:
+                best_score = song_best
+                best_ids = {song_id}
+            elif best_score > 0.0 and abs(song_best - best_score) <= 1e-9:
+                best_ids.add(song_id)
+        return set(), best_ids, best_score
 
     def _is_known_song_answer(self, text: str) -> bool:
-        exact, best_id, score = self._match_song_text(text)
+        exact, best_ids, score = self._match_song_text(text)
         if exact:
             return True
         key = _normalize_answer(text)
         if len(key) < 2:
             return False
         threshold = 0.62 if len(key) >= 4 else 0.75
-        return best_id is not None and score >= threshold
+        return bool(best_ids) and score >= threshold
 
     def _check_card_answer(self, card: dict, text: str) -> bool:
         key = _normalize_answer(text)
@@ -583,7 +714,7 @@ class OnGamesPlugin(Star):  # type: ignore
         return bool(matched & set(card.get("character_ids") or []))
 
     def _check_song_answer(self, song: dict, text: str) -> bool:
-        exact, best_id, score = self._match_song_text(text)
+        exact, best_ids, score = self._match_song_text(text)
         if exact:
             # 精确命中其他歌曲时不能模糊算到当前歌曲。
             return song["id"] in exact
@@ -591,7 +722,7 @@ class OnGamesPlugin(Star):  # type: ignore
         if len(key) < 2:
             return False
         threshold = 0.72 if len(key) >= 4 else 0.82
-        return best_id == song["id"] and score >= threshold
+        return song["id"] in best_ids and score >= threshold
 
     # ---------- 平台 / 账号 ----------
 
@@ -611,6 +742,10 @@ class OnGamesPlugin(Star):  # type: ignore
         return self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
 
     @staticmethod
+    def _norm_id(value: object) -> str:
+        return str(value or "").strip().casefold()
+
+    @staticmethod
     def _get_event_openid(event: AstrMessageEvent) -> str:
         """per_user_replace 后原始 openid 只在中央插件的 extra 里。"""
         getter = getattr(event, "get_extra", None)
@@ -623,14 +758,9 @@ class OnGamesPlugin(Star):  # type: ignore
 
     async def _is_bound_qq_sender(self, event: AstrMessageEvent, user_id: str) -> bool:
         """判断官机事件是否已被中央绑定插件替换为绑定 QQ。"""
-        getter = getattr(event, "get_extra", None)
-        if callable(getter):
-            try:
-                openid = str(getter("mzkbot_openid") or "").strip()
-            except Exception:
-                openid = ""
-            if openid:
-                return openid != user_id
+        openid = self._get_event_openid(event)
+        if openid:
+            return self._norm_id(openid) != self._norm_id(user_id)
         return await asyncio.to_thread(self.db.count_qq_bindings, user_id) > 0
 
     async def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
@@ -675,29 +805,50 @@ class OnGamesPlugin(Star):  # type: ignore
         return None
 
     def _is_user_blacklisted(self, user_id: str) -> bool:
-        return str(user_id) in {str(x) for x in self.config.get("blacklist", [])}
+        uid = self._norm_id(user_id)
+        if not uid:
+            return False
+        blacklist = {
+            self._norm_id(x)
+            for x in self.config.get("blacklist", [])
+            if str(x or "").strip()
+        }
+        return uid in blacklist
 
     def _is_event_user_blacklisted(
         self, event: AstrMessageEvent, canonical_user_id: Optional[str] = None
     ) -> bool:
         # per_user_replace 后 sender 是绑定 QQ，黑名单里写 openid 时必须一起查。
-        candidates = {str(event.get_sender_id())}
+        candidates = {self._norm_id(event.get_sender_id())}
         if canonical_user_id is not None:
-            candidates.add(str(canonical_user_id))
+            candidates.add(self._norm_id(canonical_user_id))
         openid = self._get_event_openid(event)
         if openid:
-            candidates.add(openid)
+            candidates.add(self._norm_id(openid))
+        candidates.discard("")
         return any(self._is_user_blacklisted(uid) for uid in candidates)
 
     def _is_super_user(self, user_id: str) -> bool:
-        super_users = {str(x) for x in self.config.get("super_users", [])}
-        return bool(super_users) and str(user_id) in super_users
+        uid = self._norm_id(user_id)
+        if not uid:
+            return False
+        super_users = {
+            self._norm_id(x)
+            for x in self.config.get("super_users", [])
+            if str(x or "").strip()
+        }
+        return bool(super_users) and uid in super_users
 
-    def _is_event_super_user(self, event: AstrMessageEvent) -> bool:
-        candidates = {str(event.get_sender_id())}
+    def _is_event_super_user(
+        self, event: AstrMessageEvent, canonical_user_id: Optional[str] = None
+    ) -> bool:
+        candidates = {self._norm_id(event.get_sender_id())}
+        if canonical_user_id is not None:
+            candidates.add(self._norm_id(canonical_user_id))
         openid = self._get_event_openid(event)
         if openid:
-            candidates.add(openid)
+            candidates.add(self._norm_id(openid))
+        candidates.discard("")
         return any(self._is_super_user(uid) for uid in candidates)
 
     def _get_display_name(self, user_id: str, original_name: Optional[str] = None) -> str:
@@ -726,15 +877,20 @@ class OnGamesPlugin(Star):  # type: ignore
             return f"（连接：@{self_id} {command}）"
         display = show or command
         at_text = f"@{self_id} {command}"
-        return template.format(
-            name=command,
-            command=command,
-            self_id=self_id,
-            at_text=at_text,
-            encoded_command=quote(command, safe=""),
-            encoded_name=quote(display, safe=""),
-            encoded_at_text=quote(at_text, safe=""),
-        )
+        format_kwargs = {
+            "name": display,
+            "command": command,
+            "self_id": self_id,
+            "at_text": at_text,
+            "encoded_command": quote(command, safe=""),
+            "encoded_name": quote(display, safe=""),
+            "encoded_at_text": quote(at_text, safe=""),
+        }
+        try:
+            return template.format(**format_kwargs)
+        except (KeyError, ValueError, IndexError) as exc:
+            logger.warning(f"[OurNotes] 官机链接模板格式无效，已回退默认模板: {exc}")
+            return DEFAULT_CONNECT_TEMPLATE.format(**format_kwargs)
 
     def _get_official_connect_id(self, event: AstrMessageEvent) -> str:
         return self._get_official_self_id(event) or "qq_official"
@@ -830,7 +986,8 @@ class OnGamesPlugin(Star):  # type: ignore
             return False, "抱歉，你已被禁止使用此功能 😔"
 
         if not debug_mode:
-            daily_limit = int(self.config.get("daily_play_limit", 10))
+            raw_limit = self.config.get("daily_play_limit", 10)
+            daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
             per_game = bool(self.config.get("daily_limit_per_game", False))
             can_play = await asyncio.to_thread(
                 self.db.can_play_today,
@@ -874,9 +1031,9 @@ class OnGamesPlugin(Star):  # type: ignore
             card = random.choice(candidates)
             tried.add(card["id"])
             try:
-                # 完整卡面体积较大（1-3MB），首次下载给足时间。
+                # 单次尝试限制 30s，配合整体开局总超时防止慢源长期锁群。
                 image = await asyncio.wait_for(
-                    self._load_card_image(card), timeout=60
+                    self._load_card_image(card), timeout=30
                 )
             except asyncio.TimeoutError:
                 image = None
@@ -886,6 +1043,14 @@ class OnGamesPlugin(Star):  # type: ignore
 
     async def _load_jacket_image(self, song: dict) -> Optional[Image.Image]:
         return await self.assets.fetch_image(song["jacket_key"])
+
+    async def _load_jacket_image_bounded(
+        self, song: dict, timeout: int = 15
+    ) -> Optional[Image.Image]:
+        try:
+            return await asyncio.wait_for(self._load_jacket_image(song), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
 
     async def _load_random_jacket_song(self) -> Optional[tuple[dict, Image.Image]]:
         if not self.songs:
@@ -900,7 +1065,7 @@ class OnGamesPlugin(Star):  # type: ignore
             tried.add(song["id"])
             try:
                 image = await asyncio.wait_for(
-                    self._load_jacket_image(song), timeout=35
+                    self._load_jacket_image(song), timeout=25
                 )
             except asyncio.TimeoutError:
                 image = None
@@ -943,7 +1108,7 @@ class OnGamesPlugin(Star):  # type: ignore
             try:
                 clip_path = await asyncio.wait_for(
                     self.audio.get_song_clip(song, speed=speed, reverse=reverse),
-                    timeout=150,
+                    timeout=45,
                 )
             except asyncio.TimeoutError:
                 logger.warning(f"[OurNotes] 音频处理超时，跳过歌曲 {song.get('title')}")
@@ -958,7 +1123,6 @@ class OnGamesPlugin(Star):  # type: ignore
         self,
         event: AstrMessageEvent,
         intro_text: str,
-        in_auto_mode: bool = False,
     ) -> None:
         if self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME:
             await self._send_markdown_text(
@@ -976,21 +1140,37 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _send_reveal_image(
         self, event: AstrMessageEvent, round_data: Round
     ) -> None:
-        image = None
-        if round_data.reveal_key:
-            image = await self.assets.fetch_image(round_data.reveal_key)
-        if image is None and round_data.reveal_fallback_key:
-            image = await self.assets.fetch_image(round_data.reveal_fallback_key)
-        if image is None:
-            return
+        async def _do_send() -> None:
+            image = None
+            try:
+                if round_data.reveal_key:
+                    image = await self.assets.fetch_image(
+                        round_data.reveal_key, timeout=REVEAL_IMAGE_TIMEOUT
+                    )
+                if image is None and round_data.reveal_fallback_key:
+                    image = await self.assets.fetch_image(
+                        round_data.reveal_fallback_key, timeout=REVEAL_IMAGE_TIMEOUT
+                    )
+                if image is None:
+                    return
+                compressed = await asyncio.to_thread(
+                    self.images.compress_image, image, 900, 90, "answer"
+                )
+            finally:
+                if image is not None:
+                    try:
+                        image.close()
+                    except Exception:
+                        pass
+            if compressed:
+                await event.send(event.chain_result([Comp.Image(file=compressed)]))
+
         try:
-            compressed = await asyncio.to_thread(
-                self.images.compress_image, image, 900, 90, "answer"
-            )
-        finally:
-            image.close()
-        if compressed:
-            await event.send(event.chain_result([Comp.Image(file=compressed)]))
+            await asyncio.wait_for(_do_send(), timeout=REVEAL_IMAGE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(f"[OurNotes] 答案图加载/发送超时 ({round_data.reveal_key})")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[OurNotes] 答案图发送失败: {exc}")
 
     # ---------- 猜歌 ----------
 
@@ -1033,6 +1213,52 @@ class OnGamesPlugin(Star):  # type: ignore
         async for result in self._guess_song_impl(event, "random"):
             yield result
 
+    async def _prepare_song_round(self, mode_key: str):
+        picked = await self._pick_song_and_clip(mode_key)
+        if not picked:
+            return None, "音频加载失败，请稍后再试。"
+        song, clip_path, score, game_type, effect_display = picked
+
+        pool = [s for s in self.songs if s["id"] != song["id"]]
+        if len(pool) < 11:
+            return None, "题库歌曲数量不足，无法生成选项。"
+        options = [song] + random.sample(pool, 11)
+        random.shuffle(options)
+        correct_num = options.index(song) + 1
+
+        jacket_images: list[Optional[Image.Image]] = []
+        try:
+            jacket_images = list(
+                await asyncio.gather(
+                    *(self._load_jacket_image_bounded(opt) for opt in options)
+                )
+            )
+            options_image_path = await asyncio.to_thread(
+                self.images.create_options_image,
+                options,
+                jacket_images,
+            )
+        finally:
+            for image in jacket_images:
+                if image is not None:
+                    try:
+                        image.close()
+                    except Exception:
+                        pass
+
+        if not options_image_path:
+            return None, "生成选项图失败，请稍后再试。"
+        return (
+            song,
+            clip_path,
+            score,
+            game_type,
+            effect_display,
+            options,
+            correct_num,
+            options_image_path,
+        ), None
+
     async def _guess_song_impl(self, event: AstrMessageEvent, mode_key: str):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
@@ -1044,39 +1270,33 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
             self.active_sessions.add(session_id)
 
+        game_started = False
         try:
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
-            picked = await self._pick_song_and_clip(mode_key)
-            if not picked:
-                yield event.plain_result("音频加载失败，请稍后再试。")
+            try:
+                prepared, err_msg = await asyncio.wait_for(
+                    self._prepare_song_round(mode_key),
+                    timeout=SONG_PREPARE_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("[OurNotes] 猜歌开局准备超时")
+                yield event.plain_result("音频或选项图加载超时，请稍后再试。")
                 return
-            song, clip_path, score, game_type, effect_display = picked
-
-            # 12 个选项（正确 + 11 随机）
-            pool = [s for s in self.songs if s["id"] != song["id"]]
-            if len(pool) < 11:
-                yield event.plain_result("题库歌曲数量不足，无法生成选项。")
+            if prepared is None:
+                yield event.plain_result(err_msg or "音频加载失败，请稍后再试。")
                 return
-            options = [song] + random.sample(pool, 11)
-            random.shuffle(options)
-            correct_num = options.index(song) + 1
-
-            jacket_images = await asyncio.gather(
-                *(self._load_jacket_image(opt) for opt in options)
-            )
-            options_image_path = await asyncio.to_thread(
-                self.images.create_options_image,
+            (
+                song,
+                clip_path,
+                score,
+                game_type,
+                effect_display,
                 options,
-                list(jacket_images),
-            )
-            for image in jacket_images:
-                if image is not None:
-                    try:
-                        image.close()
-                    except Exception:
-                        pass
+                correct_num,
+                options_image_path,
+            ) = prepared
 
             timeout_seconds = max(5, int(self.config.get("answer_timeout", 30) or 30))
             guesses_per_user = max(1, int(self.config.get("song_guesses_per_user", 2) or 2))
@@ -1114,6 +1334,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 yield event.plain_result("发送游戏消息失败，游戏中断。")
                 return
 
+            game_started = True
             await self._consume_daily_play(
                 event, GAME_SONG, initiator_id, initiator_name, initiator_platform
             )
@@ -1131,12 +1352,18 @@ class OnGamesPlugin(Star):  # type: ignore
             total_guesses = 0
             quit_ended_round = False
             any_genuine_attempt = False
+            round_closed = False
+            reward_stop_task: Optional[asyncio.Task] = None
 
             @session_waiter(timeout=timeout_seconds)
             async def song_waiter(
                 controller: SessionController, answer_event: AstrMessageEvent
             ):
-                nonlocal first_correct_time, total_guesses, quit_ended_round, any_genuine_attempt
+                nonlocal first_correct_time, total_guesses, quit_ended_round
+                nonlocal any_genuine_attempt, round_closed, reward_stop_task
+
+                if round_closed:
+                    return
 
                 if is_official and not self._is_at_bot(answer_event):
                     return
@@ -1146,11 +1373,17 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 if answer_text in ("仅退出本局", "退出本局"):
+                    user_id, _ = await self._get_account_identity(answer_event)
+                    if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
+                        return
+                    if correct_players:
+                        return
                     quit_ended_round = True
+                    round_closed = True
                     controller.stop()
                     return
 
-                if not answer_text.isdigit():
+                if not (answer_text.isascii() and answer_text.isdigit()):
                     return
 
                 answer_num = int(answer_text)
@@ -1158,7 +1391,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 user_id, platform = await self._get_account_identity(answer_event)
-                if self._is_event_user_blacklisted(answer_event, user_id):
+                if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
                     return
 
                 key = (user_id, platform)
@@ -1166,14 +1399,12 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
                 if user_guess_counts.get(key, 0) >= guesses_per_user:
                     return
-                user_guess_counts[key] = user_guess_counts.get(key, 0) + 1
-                total_guesses += 1
-                any_genuine_attempt = True
 
                 is_correct = answer_num == correct_num
                 user_name = answer_event.get_sender_name() or user_id
                 now = time.time()
                 score_to_add = 0
+                should_stop_after_db = False
 
                 if is_correct:
                     if first_correct_time is None:
@@ -1182,18 +1413,41 @@ class OnGamesPlugin(Star):  # type: ignore
                         correct_players[key] = {"name": user_name, "score": score}
                         if reward_valid_time > 0:
                             async def stop_after_delay():
-                                await asyncio.sleep(reward_valid_time)
-                                controller.stop()
+                                nonlocal round_closed
+                                try:
+                                    await asyncio.sleep(reward_valid_time)
+                                    if not round_closed:
+                                        round_closed = True
+                                        controller.stop()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug(f"[OurNotes] 猜歌延迟停止失败: {exc}")
 
-                            self._track_task(asyncio.create_task(stop_after_delay()))
+                            reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
-                            controller.stop()
+                            round_closed = True
+                            should_stop_after_db = True
                     elif (
                         reward_valid_time > 0
                         and now - first_correct_time <= reward_valid_time
                     ):
                         score_to_add = score
                         correct_players[key] = {"name": user_name, "score": score}
+                    else:
+                        return
+
+                user_guess_counts[key] = user_guess_counts.get(key, 0) + 1
+                total_guesses += 1
+                any_genuine_attempt = True
+
+                if (
+                    max_guess_attempts > 0
+                    and total_guesses >= max_guess_attempts
+                    and not correct_players
+                ):
+                    round_closed = True
+                    should_stop_after_db = True
 
                 await asyncio.to_thread(
                     self.db.update_stats,
@@ -1205,20 +1459,31 @@ class OnGamesPlugin(Star):  # type: ignore
                     is_correct,
                 )
 
-                if (
-                    max_guess_attempts > 0
-                    and total_guesses >= max_guess_attempts
-                    and not correct_players
-                ):
+                if should_stop_after_db:
                     controller.stop()
 
+            session_filter = GameSessionFilter(
+                target_session=session_id,
+                origin_event=event,
+                is_official=is_official,
+                is_at_bot_fn=self._is_at_bot,
+                numeric_max=len(options),
+            )
             try:
-                await song_waiter(event, session_filter=GameSessionFilter())
+                await song_waiter(event, session_filter=session_filter)
             except TimeoutError:
                 pass
             except Exception as e:
                 # 答题回调里的写库/身份解析抛错时，不能让异常直接掀掉整局（旧实现只捕 TimeoutError）
                 logger.error(f"[OurNotes] song_waiter 等待器异常，按超时处理: {e}", exc_info=True)
+            finally:
+                round_closed = True
+                if reward_stop_task is not None and not reward_stop_task.done():
+                    reward_stop_task.cancel()
+                    try:
+                        await reward_stop_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
             # 无人作答时由发起者承担一次失败
             if not any_genuine_attempt:
@@ -1233,9 +1498,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
 
             correct_name = song["title"]
-            if quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
-            elif correct_players:
+            if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
                     result_text = (
@@ -1246,6 +1509,8 @@ class OnGamesPlugin(Star):  # type: ignore
                         f"🎉 恭喜以下玩家答对！每人获得{score}分！\n"
                         f"{names}\n\n正确答案: {correct_name}"
                     )
+            elif quit_ended_round:
+                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
             elif total_guesses > 0:
                 result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
             else:
@@ -1264,7 +1529,8 @@ class OnGamesPlugin(Star):  # type: ignore
         finally:
             self.active_sessions.discard(session_id)
             self.game_sessions.pop(session_id, None)
-            self.last_game_end_time[session_id] = time.time()
+            if game_started:
+                self.last_game_end_time[session_id] = time.time()
 
     # ---------- 猜卡面 ----------
 
@@ -1279,6 +1545,35 @@ class OnGamesPlugin(Star):  # type: ignore
         async for result in self._guess_card_impl(event):
             yield result
 
+    async def _prepare_card_round(self):
+        picked = await self._load_random_card()
+        if not picked:
+            return None, "卡面加载失败，请稍后再试。"
+        card, image = picked
+        processed: Optional[Image.Image] = None
+        try:
+            effect_name, effect_display, difficulty = self.images.random_card_effect()
+            processed = await asyncio.to_thread(
+                self.images.apply_card_effects, image, [effect_name]
+            )
+            compressed = await asyncio.to_thread(
+                self.images.compress_image, processed, 900, 90, "question"
+            )
+        finally:
+            if processed is not None and processed is not image:
+                try:
+                    processed.close()
+                except Exception:
+                    pass
+            try:
+                image.close()
+            except Exception:
+                pass
+
+        if not compressed:
+            return None, "处理卡面图片失败，请稍后再试。"
+        return (card, effect_display, difficulty, compressed), None
+
     async def _guess_card_impl(self, event: AstrMessageEvent):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
@@ -1290,32 +1585,24 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
             self.active_sessions.add(session_id)
 
+        game_started = False
         try:
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
-            picked = await self._load_random_card()
-            if not picked:
-                yield event.plain_result("卡面加载失败，请稍后再试。")
-                return
-            card, image = picked
-
-            effect_name, effect_display, difficulty = self.images.random_card_effect()
-            processed = await asyncio.to_thread(
-                self.images.apply_card_effects, image, [effect_name]
-            )
             try:
-                compressed = await asyncio.to_thread(
-                    self.images.compress_image, processed, 900, 90, "question"
+                prepared, err_msg = await asyncio.wait_for(
+                    self._prepare_card_round(),
+                    timeout=CARD_PREPARE_TIMEOUT,
                 )
-            finally:
-                if processed is not image:
-                    processed.close()
-                image.close()
-
-            if not compressed:
-                yield event.plain_result("处理卡面图片失败，请稍后再试。")
+            except asyncio.TimeoutError:
+                logger.warning("[OurNotes] 猜卡面开局准备超时")
+                yield event.plain_result("卡面加载超时，请稍后再试。")
                 return
+            if prepared is None:
+                yield event.plain_result(err_msg or "卡面加载失败，请稍后再试。")
+                return
+            card, effect_display, difficulty, compressed = prepared
 
             timeout_seconds = max(5, int(self.config.get("answer_timeout", 30) or 30))
             max_guess_attempts = int(self.config.get("max_guess_attempts", 10) or 0)
@@ -1372,6 +1659,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 yield event.plain_result("发送游戏消息失败，游戏中断。")
                 return
 
+            game_started = True
             await self._consume_daily_play(
                 event, GAME_CARD, initiator_id, initiator_name, initiator_platform
             )
@@ -1390,12 +1678,18 @@ class OnGamesPlugin(Star):  # type: ignore
             total_guesses = 0
             quit_ended_round = False
             any_genuine_attempt = False
+            round_closed = False
+            reward_stop_task: Optional[asyncio.Task] = None
 
             @session_waiter(timeout=timeout_seconds)
             async def card_waiter(
                 controller: SessionController, answer_event: AstrMessageEvent
             ):
-                nonlocal first_correct_time, total_guesses, quit_ended_round, any_genuine_attempt
+                nonlocal first_correct_time, total_guesses, quit_ended_round
+                nonlocal any_genuine_attempt, round_closed, reward_stop_task
+
+                if round_closed:
+                    return
 
                 if is_official and not self._is_at_bot(answer_event):
                     return
@@ -1405,7 +1699,13 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 if answer_text in ("仅退出本局", "退出本局"):
+                    user_id, _ = await self._get_account_identity(answer_event)
+                    if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
+                        return
+                    if correct_players:
+                        return
                     quit_ended_round = True
+                    round_closed = True
                     controller.stop()
                     return
 
@@ -1413,14 +1713,12 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 user_id, platform = await self._get_account_identity(answer_event)
-                if self._is_event_user_blacklisted(answer_event, user_id):
+                if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
                     return
 
                 key = (user_id, platform)
                 if key in correct_players:
                     return
-                total_guesses += 1
-                any_genuine_attempt = True
                 user_name = answer_event.get_sender_name() or user_id
                 is_correct = self._check_card_answer(card, answer_text)
 
@@ -1429,80 +1727,116 @@ class OnGamesPlugin(Star):  # type: ignore
                     if first_correct_time is None:
                         first_correct_time = now
                         correct_players[key] = {"name": user_name}
+                        total_guesses += 1
+                        any_genuine_attempt = True
                         if reward_valid_time > 0:
                             async def stop_after_delay():
-                                await asyncio.sleep(reward_valid_time)
-                                controller.stop()
+                                nonlocal round_closed
+                                try:
+                                    await asyncio.sleep(reward_valid_time)
+                                    if not round_closed:
+                                        round_closed = True
+                                        controller.stop()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug(f"[OurNotes] 猜卡面延迟停止失败: {exc}")
 
-                            self._track_task(asyncio.create_task(stop_after_delay()))
+                            reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
+                            round_closed = True
                             controller.stop()
                     elif (
                         reward_valid_time > 0
                         and now - first_correct_time <= reward_valid_time
                     ):
                         correct_players[key] = {"name": user_name}
-                elif key not in recorded_attempts:
-                    recorded_attempts.add(key)
-                    failed_attempters.append(
-                        {"user_id": user_id, "platform": platform, "name": user_name}
-                    )
+                        total_guesses += 1
+                        any_genuine_attempt = True
+                    else:
+                        return
+                else:
+                    total_guesses += 1
+                    any_genuine_attempt = True
+                    if key not in recorded_attempts:
+                        recorded_attempts.add(key)
+                        failed_attempters.append(
+                            {"user_id": user_id, "platform": platform, "name": user_name}
+                        )
 
                 if (
                     max_guess_attempts > 0
                     and total_guesses >= max_guess_attempts
                     and not correct_players
                 ):
+                    round_closed = True
                     controller.stop()
 
+            session_filter = GameSessionFilter(
+                target_session=session_id,
+                origin_event=event,
+                is_official=is_official,
+                is_at_bot_fn=self._is_at_bot,
+                answer_matcher=self._is_known_character_answer,
+            )
             try:
-                await card_waiter(event, session_filter=GameSessionFilter())
+                await card_waiter(event, session_filter=session_filter)
             except TimeoutError:
                 pass
             except Exception as e:
                 # 答题回调里的写库/身份解析抛错时，不能让异常直接掀掉整局（旧实现只捕 TimeoutError）
                 logger.error(f"[OurNotes] card_waiter 等待器异常，按超时处理: {e}", exc_info=True)
+            finally:
+                round_closed = True
+                if reward_stop_task is not None and not reward_stop_task.done():
+                    reward_stop_task.cancel()
+                    try:
+                        await reward_stop_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
+            batch_records: list[tuple[str, str, str, str, int, bool]] = []
             for failed in failed_attempters:
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    failed["user_id"],
-                    failed["name"],
-                    failed["platform"],
-                    GAME_CARD,
-                    0,
-                    False,
+                failed_key = (failed["user_id"], failed["platform"])
+                if failed_key in correct_players:
+                    # 同一轮先猜错后猜对不重复计一次失败，避免拉低正确率。
+                    continue
+                batch_records.append(
+                    (
+                        failed["user_id"],
+                        failed["name"],
+                        failed["platform"],
+                        GAME_CARD,
+                        0,
+                        False,
+                    )
                 )
 
             for key, winner in correct_players.items():
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    key[0],
-                    winner["name"],
-                    key[1],
-                    GAME_CARD,
-                    difficulty,
-                    True,
+                batch_records.append(
+                    (key[0], winner["name"], key[1], GAME_CARD, difficulty, True)
                 )
 
             if not any_genuine_attempt:
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    initiator_id,
-                    initiator_name,
-                    initiator_platform,
-                    GAME_CARD,
-                    0,
-                    False,
+                batch_records.append(
+                    (
+                        initiator_id,
+                        initiator_name,
+                        initiator_platform,
+                        GAME_CARD,
+                        0,
+                        False,
+                    )
                 )
+
+            if batch_records:
+                await asyncio.to_thread(self.db.update_stats_batch, batch_records)
 
             correct_name = round_data.display_answer
             if card.get("kind") == "support" and card.get("title"):
                 correct_name = f"{correct_name}（{card['title']}）"
 
-            if quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
-            elif correct_players:
+            if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
                     result_text = (
@@ -1514,6 +1848,8 @@ class OnGamesPlugin(Star):  # type: ignore
                         f"🎉 恭喜以下玩家答对！每人获得{difficulty}分！\n"
                         f"{names}\n\n正确答案: {correct_name}"
                     )
+            elif quit_ended_round:
+                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
             elif total_guesses > 0:
                 result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
             else:
@@ -1532,7 +1868,8 @@ class OnGamesPlugin(Star):  # type: ignore
         finally:
             self.active_sessions.discard(session_id)
             self.game_sessions.pop(session_id, None)
-            self.last_game_end_time[session_id] = time.time()
+            if game_started:
+                self.last_game_end_time[session_id] = time.time()
 
     # ---------- 猜曲绘 ----------
 
@@ -1547,6 +1884,35 @@ class OnGamesPlugin(Star):  # type: ignore
         async for result in self._guess_jacket_impl(event):
             yield result
 
+    async def _prepare_jacket_round(self):
+        picked = await self._load_random_jacket_song()
+        if not picked:
+            return None, "曲绘加载失败，请稍后再试。"
+        song, image = picked
+        processed: Optional[Image.Image] = None
+        try:
+            effect_name, effect_display, _ = self.images.random_jacket_effect()
+            processed, actual_difficulty = await asyncio.to_thread(
+                self.images.apply_jacket_effect, image, effect_name
+            )
+            compressed = await asyncio.to_thread(
+                self.images.compress_image, processed, 900, 90, "question"
+            )
+        finally:
+            if processed is not None and processed is not image:
+                try:
+                    processed.close()
+                except Exception:
+                    pass
+            try:
+                image.close()
+            except Exception:
+                pass
+
+        if not compressed:
+            return None, "处理曲绘图片失败，请稍后再试。"
+        return (song, effect_display, actual_difficulty, compressed), None
+
     async def _guess_jacket_impl(self, event: AstrMessageEvent):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
@@ -1558,32 +1924,24 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
             self.active_sessions.add(session_id)
 
+        game_started = False
         try:
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
-            picked = await self._load_random_jacket_song()
-            if not picked:
-                yield event.plain_result("曲绘加载失败，请稍后再试。")
-                return
-            song, image = picked
-
-            effect_name, effect_display, difficulty = self.images.random_jacket_effect()
-            processed, actual_difficulty = await asyncio.to_thread(
-                self.images.apply_jacket_effect, image, effect_name
-            )
             try:
-                compressed = await asyncio.to_thread(
-                    self.images.compress_image, processed, 900, 90, "question"
+                prepared, err_msg = await asyncio.wait_for(
+                    self._prepare_jacket_round(),
+                    timeout=JACKET_PREPARE_TIMEOUT,
                 )
-            finally:
-                if processed is not image:
-                    processed.close()
-                image.close()
-
-            if not compressed:
-                yield event.plain_result("处理曲绘图片失败，请稍后再试。")
+            except asyncio.TimeoutError:
+                logger.warning("[OurNotes] 猜曲绘开局准备超时")
+                yield event.plain_result("曲绘加载超时，请稍后再试。")
                 return
+            if prepared is None:
+                yield event.plain_result(err_msg or "曲绘加载失败，请稍后再试。")
+                return
+            song, effect_display, actual_difficulty, compressed = prepared
 
             timeout_seconds = max(5, int(self.config.get("answer_timeout", 30) or 30))
             max_guess_attempts = int(self.config.get("max_guess_attempts", 10) or 0)
@@ -1619,6 +1977,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 yield event.plain_result("发送游戏消息失败，游戏中断。")
                 return
 
+            game_started = True
             await self._consume_daily_play(
                 event, GAME_JACKET, initiator_id, initiator_name, initiator_platform
             )
@@ -1635,12 +1994,18 @@ class OnGamesPlugin(Star):  # type: ignore
             total_guesses = 0
             quit_ended_round = False
             any_genuine_attempt = False
+            round_closed = False
+            reward_stop_task: Optional[asyncio.Task] = None
 
             @session_waiter(timeout=timeout_seconds)
             async def jacket_waiter(
                 controller: SessionController, answer_event: AstrMessageEvent
             ):
-                nonlocal first_correct_time, total_guesses, quit_ended_round, any_genuine_attempt
+                nonlocal first_correct_time, total_guesses, quit_ended_round
+                nonlocal any_genuine_attempt, round_closed, reward_stop_task
+
+                if round_closed:
+                    return
 
                 if is_official and not self._is_at_bot(answer_event):
                     return
@@ -1650,7 +2015,13 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 if answer_text in ("仅退出本局", "退出本局"):
+                    user_id, _ = await self._get_account_identity(answer_event)
+                    if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
+                        return
+                    if correct_players:
+                        return
                     quit_ended_round = True
+                    round_closed = True
                     controller.stop()
                     return
 
@@ -1658,14 +2029,12 @@ class OnGamesPlugin(Star):  # type: ignore
                     return
 
                 user_id, platform = await self._get_account_identity(answer_event)
-                if self._is_event_user_blacklisted(answer_event, user_id):
+                if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
                     return
 
                 key = (user_id, platform)
                 if key in correct_players:
                     return
-                total_guesses += 1
-                any_genuine_attempt = True
                 user_name = answer_event.get_sender_name() or user_id
                 is_correct = self._check_song_answer(song, answer_text)
 
@@ -1674,77 +2043,112 @@ class OnGamesPlugin(Star):  # type: ignore
                     if first_correct_time is None:
                         first_correct_time = now
                         correct_players[key] = {"name": user_name}
+                        total_guesses += 1
+                        any_genuine_attempt = True
                         if reward_valid_time > 0:
                             async def stop_after_delay():
-                                await asyncio.sleep(reward_valid_time)
-                                controller.stop()
+                                nonlocal round_closed
+                                try:
+                                    await asyncio.sleep(reward_valid_time)
+                                    if not round_closed:
+                                        round_closed = True
+                                        controller.stop()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug(f"[OurNotes] 猜曲绘延迟停止失败: {exc}")
 
-                            self._track_task(asyncio.create_task(stop_after_delay()))
+                            reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
                         else:
+                            round_closed = True
                             controller.stop()
                     elif (
                         reward_valid_time > 0
                         and now - first_correct_time <= reward_valid_time
                     ):
                         correct_players[key] = {"name": user_name}
-                elif key not in recorded_attempts:
-                    recorded_attempts.add(key)
-                    failed_attempters.append(
-                        {"user_id": user_id, "platform": platform, "name": user_name}
-                    )
+                        total_guesses += 1
+                        any_genuine_attempt = True
+                    else:
+                        return
+                else:
+                    total_guesses += 1
+                    any_genuine_attempt = True
+                    if key not in recorded_attempts:
+                        recorded_attempts.add(key)
+                        failed_attempters.append(
+                            {"user_id": user_id, "platform": platform, "name": user_name}
+                        )
 
                 if (
                     max_guess_attempts > 0
                     and total_guesses >= max_guess_attempts
                     and not correct_players
                 ):
+                    round_closed = True
                     controller.stop()
 
+            session_filter = GameSessionFilter(
+                target_session=session_id,
+                origin_event=event,
+                is_official=is_official,
+                is_at_bot_fn=self._is_at_bot,
+                answer_matcher=self._is_known_song_answer,
+            )
             try:
-                await jacket_waiter(event, session_filter=GameSessionFilter())
+                await jacket_waiter(event, session_filter=session_filter)
             except TimeoutError:
                 pass
             except Exception as e:
                 # 答题回调里的写库/身份解析抛错时，不能让异常直接掀掉整局（旧实现只捕 TimeoutError）
                 logger.error(f"[OurNotes] jacket_waiter 等待器异常，按超时处理: {e}", exc_info=True)
+            finally:
+                round_closed = True
+                if reward_stop_task is not None and not reward_stop_task.done():
+                    reward_stop_task.cancel()
+                    try:
+                        await reward_stop_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
+            batch_records: list[tuple[str, str, str, str, int, bool]] = []
             for failed in failed_attempters:
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    failed["user_id"],
-                    failed["name"],
-                    failed["platform"],
-                    GAME_JACKET,
-                    0,
-                    False,
+                failed_key = (failed["user_id"], failed["platform"])
+                if failed_key in correct_players:
+                    continue
+                batch_records.append(
+                    (
+                        failed["user_id"],
+                        failed["name"],
+                        failed["platform"],
+                        GAME_JACKET,
+                        0,
+                        False,
+                    )
                 )
 
             for key, winner in correct_players.items():
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    key[0],
-                    winner["name"],
-                    key[1],
-                    GAME_JACKET,
-                    actual_difficulty,
-                    True,
+                batch_records.append(
+                    (key[0], winner["name"], key[1], GAME_JACKET, actual_difficulty, True)
                 )
 
             if not any_genuine_attempt:
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    initiator_id,
-                    initiator_name,
-                    initiator_platform,
-                    GAME_JACKET,
-                    0,
-                    False,
+                batch_records.append(
+                    (
+                        initiator_id,
+                        initiator_name,
+                        initiator_platform,
+                        GAME_JACKET,
+                        0,
+                        False,
+                    )
                 )
 
+            if batch_records:
+                await asyncio.to_thread(self.db.update_stats_batch, batch_records)
+
             correct_name = song["title"]
-            if quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
-            elif correct_players:
+            if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
                     result_text = (
@@ -1756,6 +2160,8 @@ class OnGamesPlugin(Star):  # type: ignore
                         f"🎉 恭喜以下玩家答对！每人获得{actual_difficulty}分！\n"
                         f"{names}\n\n正确答案: {correct_name}"
                     )
+            elif quit_ended_round:
+                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
             elif total_guesses > 0:
                 result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
             else:
@@ -1774,7 +2180,8 @@ class OnGamesPlugin(Star):  # type: ignore
         finally:
             self.active_sessions.discard(session_id)
             self.game_sessions.pop(session_id, None)
-            self.last_game_end_time[session_id] = time.time()
+            if game_started:
+                self.last_game_end_time[session_id] = time.time()
 
     # ---------- 帮助 ----------
 
@@ -1879,7 +2286,10 @@ class OnGamesPlugin(Star):  # type: ignore
                     "请先发送 /绑定QQ 你的QQ号，完成邮箱验证后再使用。",
                 ]
             )
-        elif user_id != raw_user_id:
+        elif (
+            raw_platform == OFFICIAL_PLATFORM_NAME
+            and platform == DEFAULT_PLATFORM_NAME
+        ) or user_id != raw_user_id:
             identity_lines.append(f"🔗 统计账号: {user_id}")
 
         stats = await asyncio.to_thread(self.db.get_user_all_stats, user_id, platform)
@@ -1893,7 +2303,13 @@ class OnGamesPlugin(Star):  # type: ignore
         if game:
             row = stats.get(game)
             score, attempts, correct = (row if row else (0, 0, 0))
-            rank = await asyncio.to_thread(self.db.get_user_rank, score, game)
+            rank = await asyncio.to_thread(
+                self.db.get_user_rank,
+                score,
+                game,
+                correct_attempts=correct,
+                attempts=attempts,
+            )
             accuracy = (correct * 100 / attempts) if attempts > 0 else 0
             game_label = GAME_LABELS.get(game, game)
             lines = [
@@ -1909,7 +2325,13 @@ class OnGamesPlugin(Star):  # type: ignore
             score = sum(int(v[0] or 0) for v in stats.values())
             attempts = sum(int(v[1] or 0) for v in stats.values())
             correct = sum(int(v[2] or 0) for v in stats.values())
-            rank = await asyncio.to_thread(self.db.get_user_rank, score, None)
+            rank = await asyncio.to_thread(
+                self.db.get_user_rank,
+                score,
+                None,
+                correct_attempts=correct,
+                attempts=attempts,
+            )
             accuracy = (correct * 100 / attempts) if attempts > 0 else 0
             lines = [
                 "\n".join(identity_lines),
@@ -1930,13 +2352,14 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
 
         # 今日剩余
-        daily_limit = int(self.config.get("daily_play_limit", 10))
+        raw_limit = self.config.get("daily_play_limit", 10)
+        daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
         per_game = bool(self.config.get("daily_limit_per_game", False))
-        if daily_limit == -1:
+        if daily_limit < 0:
             lines.append("📅 今日剩余: 无限次数")
         elif game:
             plays = await asyncio.to_thread(
-                self.db.get_today_plays, user_id, platform, game
+                self.db.get_today_plays, user_id, platform, game if per_game else None
             )
             lines.append(f"📅 今日剩余: {max(0, daily_limit - plays)}次")
         elif per_game:
@@ -2070,13 +2493,13 @@ class OnGamesPlugin(Star):  # type: ignore
         ),
     )
     async def reset_daily_limit(self, event: AstrMessageEvent):
-        sender_id = str(event.get_sender_id())
-        if not self._is_event_super_user(event):
+        canonical_id, _ = await self._get_account_identity(event)
+        if not self._is_event_super_user(event, canonical_id):
             yield event.plain_result("只有管理员才能使用此命令哦~")
             return
 
         parts = _strip_command_prefix(event.message_str).split()
-        target_id = parts[1] if len(parts) > 1 and parts[1].isdigit() else sender_id
+        target_id = parts[1].strip() if len(parts) > 1 and parts[1].strip() else canonical_id
         ok = await asyncio.to_thread(self.db.reset_daily_limit, target_id)
         if ok:
             yield event.plain_result(f"已重置用户 {target_id} 的今日游戏次数。")
@@ -2091,15 +2514,14 @@ class OnGamesPlugin(Star):  # type: ignore
         ),
     )
     async def refresh_master_data(self, event: AstrMessageEvent):
-        sender_id = str(event.get_sender_id())
-        if not self._is_event_super_user(event):
+        canonical_id, _ = await self._get_account_identity(event)
+        if not self._is_event_super_user(event, canonical_id):
             yield event.plain_result("只有管理员才能使用此命令哦~")
             return
 
         yield event.plain_result("正在检查 master 题库更新，请稍候…")
         try:
             updated = await self.master_data.refresh_if_stale(force=True)
-            self._rebuild_indexes()
             if updated:
                 yield event.plain_result(
                     f"题库更新完成！\n"
@@ -2108,7 +2530,9 @@ class OnGamesPlugin(Star):  # type: ignore
                     f"角色: {len(self.characters)}"
                 )
             else:
-                yield event.plain_result("题库已是最新版本。")
+                yield event.plain_result(
+                    "题库刷新失败，继续使用本地缓存（详情请查看后台日志）。"
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 手动刷新题库失败: {exc}", exc_info=True)
             yield event.plain_result(f"刷新失败: {exc}")

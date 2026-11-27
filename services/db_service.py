@@ -49,11 +49,13 @@ class DatabaseService:
     # ---------- 基础 ----------
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA mmap_size=0")
+        conn.execute("PRAGMA temp_store=FILE")
         conn.execute("PRAGMA cache_size=-2048")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         return conn
 
     @staticmethod
@@ -66,6 +68,7 @@ class DatabaseService:
     def init_db(self) -> None:
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -120,8 +123,20 @@ class DatabaseService:
                 "ON user_stats(game, score DESC)"
             )
             cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_stats_rank "
+                "ON user_stats(game, score DESC, correct_attempts DESC, attempts ASC)"
+            )
+            cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_daily_date "
                 "ON daily_plays(play_date)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bindings_qq "
+                "ON account_bindings(official_platform, qq_user_id)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bindings_qq_user "
+                "ON account_bindings(qq_user_id)"
             )
             conn.commit()
         finally:
@@ -399,28 +414,53 @@ class DatabaseService:
         score: int,
         correct: bool,
     ) -> None:
-        platform = self._normalize_platform(platform_name)
+        self.update_stats_batch(
+            [(user_id, user_name, platform_name, game, score, correct)]
+        )
+
+    def update_stats_batch(
+        self,
+        records: list[tuple[str, str, str, str, int, bool]],
+    ) -> None:
+        """在单个事务内批量更新统计与最新昵称，避免多赢家/多失败者逐条建连提交。"""
+        if not records:
+            return
         conn = self._connect()
         try:
-            conn.execute(
-                "INSERT INTO user_stats "
-                "(user_id, platform_name, game, user_name, score, attempts, correct_attempts) "
-                "VALUES (?, ?, ?, ?, ?, 1, ?) "
-                "ON CONFLICT(user_id, platform_name, game) DO UPDATE SET "
-                "user_name = excluded.user_name, "
-                "score = user_stats.score + excluded.score, "
-                "attempts = user_stats.attempts + 1, "
-                "correct_attempts = user_stats.correct_attempts + excluded.correct_attempts",
-                (
-                    str(user_id),
-                    platform,
-                    game,
-                    user_name,
-                    int(score),
-                    1 if correct else 0,
-                ),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            for user_id, user_name, platform_name, game, score, correct in records:
+                platform = self._normalize_platform(platform_name)
+                uid = str(user_id)
+                conn.execute(
+                    "INSERT INTO user_stats "
+                    "(user_id, platform_name, game, user_name, score, attempts, correct_attempts) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?) "
+                    "ON CONFLICT(user_id, platform_name, game) DO UPDATE SET "
+                    "user_name = COALESCE(NULLIF(excluded.user_name, ''), user_stats.user_name), "
+                    "score = user_stats.score + excluded.score, "
+                    "attempts = user_stats.attempts + 1, "
+                    "correct_attempts = user_stats.correct_attempts + excluded.correct_attempts",
+                    (
+                        uid,
+                        platform,
+                        game,
+                        user_name,
+                        int(score),
+                        1 if correct else 0,
+                    ),
+                )
+                if user_name:
+                    conn.execute(
+                        "INSERT INTO user_profiles (user_id, platform_name, user_name) "
+                        "VALUES (?, ?, ?) "
+                        "ON CONFLICT(user_id, platform_name) DO UPDATE SET "
+                        "user_name = COALESCE(NULLIF(excluded.user_name, ''), user_profiles.user_name)",
+                        (uid, platform, user_name),
+                    )
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -458,21 +498,95 @@ class DatabaseService:
         correct = sum(int(v[2] or 0) for v in stats.values())
         return score, attempts, correct
 
-    def get_user_rank(self, score: int, game: Optional[str] = None) -> int:
+    def get_user_rank(
+        self,
+        score: int,
+        game: Optional[str] = None,
+        *,
+        correct_attempts: Optional[int] = None,
+        attempts: Optional[int] = None,
+    ) -> int:
+        """计算排名，口径与 get_ranking 一致（排除已绑定官机行并支持同分次序）。"""
         conn = self._connect()
         try:
+            score_val = int(score)
+            use_tiebreaker = correct_attempts is not None and attempts is not None
             if game:
+                if use_tiebreaker:
+                    correct_val = int(correct_attempts)
+                    attempts_val = int(attempts)
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM user_stats AS s "
+                        "LEFT JOIN account_bindings AS b "
+                        "ON b.official_platform = s.platform_name "
+                        "AND b.official_user_id = s.user_id "
+                        "WHERE s.game = ? "
+                        "AND (b.official_user_id IS NULL OR s.platform_name != ?) "
+                        "AND ("
+                        "  s.score > ? "
+                        "  OR (s.score = ? AND s.correct_attempts > ?) "
+                        "  OR (s.score = ? AND s.correct_attempts = ? AND s.attempts < ?)"
+                        ")",
+                        (
+                            game,
+                            OFFICIAL_PLATFORM_NAME,
+                            score_val,
+                            score_val,
+                            correct_val,
+                            score_val,
+                            correct_val,
+                            attempts_val,
+                        ),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM user_stats AS s "
+                        "LEFT JOIN account_bindings AS b "
+                        "ON b.official_platform = s.platform_name "
+                        "AND b.official_user_id = s.user_id "
+                        "WHERE s.game = ? "
+                        "AND (b.official_user_id IS NULL OR s.platform_name != ?) "
+                        "AND s.score > ?",
+                        (game, OFFICIAL_PLATFORM_NAME, score_val),
+                    ).fetchone()
+            elif use_tiebreaker:
+                correct_val = int(correct_attempts)
+                attempts_val = int(attempts)
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM user_stats WHERE game = ? AND score > ?",
-                    (game, int(score)),
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT SUM(s.score) AS total_score, "
+                    "         SUM(s.correct_attempts) AS total_correct, "
+                    "         SUM(s.attempts) AS total_attempts "
+                    "  FROM user_stats AS s "
+                    "  LEFT JOIN account_bindings AS b "
+                    "  ON b.official_platform = s.platform_name "
+                    "  AND b.official_user_id = s.user_id "
+                    "  WHERE (b.official_user_id IS NULL OR s.platform_name != ?) "
+                    "  GROUP BY s.user_id, s.platform_name"
+                    ") WHERE total_score > ? "
+                    "  OR (total_score = ? AND total_correct > ?) "
+                    "  OR (total_score = ? AND total_correct = ? AND total_attempts < ?)",
+                    (
+                        OFFICIAL_PLATFORM_NAME,
+                        score_val,
+                        score_val,
+                        correct_val,
+                        score_val,
+                        correct_val,
+                        attempts_val,
+                    ),
                 ).fetchone()
             else:
                 row = conn.execute(
                     "SELECT COUNT(*) FROM ("
-                    "  SELECT SUM(score) AS total FROM user_stats "
-                    "  GROUP BY user_id, platform_name"
+                    "  SELECT SUM(s.score) AS total FROM user_stats AS s "
+                    "  LEFT JOIN account_bindings AS b "
+                    "  ON b.official_platform = s.platform_name "
+                    "  AND b.official_user_id = s.user_id "
+                    "  WHERE (b.official_user_id IS NULL OR s.platform_name != ?) "
+                    "  GROUP BY s.user_id, s.platform_name"
                     ") WHERE total > ?",
-                    (int(score),),
+                    (OFFICIAL_PLATFORM_NAME, score_val),
                 ).fetchone()
             return int(row[0]) + 1 if row else 1
         finally:
@@ -565,7 +679,7 @@ class DatabaseService:
         daily_limit: int,
         per_game: bool = False,
     ) -> bool:
-        if daily_limit == -1:
+        if daily_limit < 0:
             return True
         plays = self.get_today_plays(
             user_id, platform_name, game if per_game else None
@@ -601,10 +715,11 @@ class DatabaseService:
     def reset_daily_limit(
         self, user_id: str, platform_name: Optional[str] = None, game: Optional[str] = None
     ) -> bool:
+        today = _today()
         conn = self._connect()
         try:
-            params: list = [str(user_id)]
-            sql = "DELETE FROM daily_plays WHERE user_id = ?"
+            params: list = [str(user_id), today]
+            sql = "DELETE FROM daily_plays WHERE user_id = ? AND play_date = ?"
             if platform_name:
                 sql += " AND platform_name = ?"
                 params.append(self._normalize_platform(platform_name))
@@ -643,7 +758,7 @@ class DatabaseService:
                 return True
             cursor = conn.execute(
                 "UPDATE user_profiles SET custom_name = NULL "
-                "WHERE user_id = ? AND platform_name = ?",
+                "WHERE user_id = ? AND platform_name = ? AND custom_name IS NOT NULL",
                 (str(user_id), platform),
             )
             conn.commit()

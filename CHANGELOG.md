@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.7
+- 排行榜 Pilmoji 远端表情渲染容错：仅含 emoji 的文本走 Pilmoji，遇 SSL/网络异常自动回退纯 PIL 渲染并触发 120s 熔断冷却，避免 `emojicdn.elk.sh` 故障导致排行榜报错。
+- 重构 `GameSessionFilter`：增加插件独立会话命名空间 `on_games:` 防止跨插件 `USER_SESSIONS` 冲突；识别 AstrBot 4.30 `activated_handlers` 放行其它插件 `/` 指令，并结合各游戏候选判定与官机 `@bot` 校验避免吞掉无关消息。
+- 修复对局状态机并发与统计缺陷：增加 `round_closed` 守卫与延迟停止任务取消；猜歌先落库再 `controller.stop()`；猜卡面/猜曲绘先猜错后猜对不再双计失败；黑名单不可触发 `退出本局` 且奖励窗口内退出不覆盖赢家结算；批量事务提交结算统计。
+- 增加开局准备总超时（猜歌 90s / 猜卡面与猜曲绘 60s）与答案图 20s 超时容错；准备/发送失败不再触发冷却惩罚；修复猜歌选项图失败仍开局的问题并确保异常路径释放 PIL 图像。
+- 修复 `perf(memory)` 回归与缓存问题：`_duration_cache` 与 `_font_cache` 加线程锁；`shared_masterdata_dir` 校验版本后再加载且支持本地重建回退；异步化资源读写、WebP 解码与 masterdata 加载落盘；缓存命中不再整曲读入内存，损坏音频自动清理，拒绝缓存 HTML 错误页；修复 `asset_cache_max_mb=0` 与 `clip_start_ratio_min=0` 被当作假值覆盖的问题。
+- 数据库与身份优化：`PRAGMA journal_mode=WAL` 仅在 `init_db()` 执行；补齐 `idx_bindings_qq` 与 `idx_stats_rank` 索引；`get_user_rank` 对齐排行榜排除与同分次序；`reset_daily_limit` 仅重置当日且支持 openid；修复 `on分数` 共享次数剩余显示与 `per_user_replace` 下 `🔗 统计账号` 展示；黑名单/管理员 ID 统一 `strip().casefold()` 且管理员补查绑定 QQ；`on刷新题库` 失败不再误报“已是最新版本”。
+- 清理 `master_data_service` 启动/更新日志中的版本号输出，优化冷启动失败短退避重试与答案匹配细节。
+
 ## v1.0.6
 - 识别 QQ 官方 Webhook 适配器（qq_official_webhook），统一归一到 qq_official；Webhook 模式下绑定解析与分数合并不再失效。
 - 黑名单/超级用户判定补上 event.extra 里的 mzkbot_openid，per_user_replace 后按 openid 配置的拉黑/管理员权限仍生效。

@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -64,6 +65,7 @@ class AudioService:
         self.ffmpeg = _find_ffmpeg()
         self.ffprobe = _find_ffprobe()
         self._duration_cache: OrderedDict[str, float] = OrderedDict()
+        self._duration_lock = threading.Lock()
         if PYDUB_AVAILABLE and AudioSegment is not None and self.ffmpeg:
             # 让 pydub 回退路径也能使用 imageio-ffmpeg 自带的二进制。
             try:
@@ -87,14 +89,27 @@ class AudioService:
             )
         return self._executor
 
+    @staticmethod
+    def _config_float(config, key: str, default: float) -> float:
+        if not config:
+            return default
+        raw = config.get(key, default)
+        if raw is None or raw == "":
+            return default
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return default
+
     # ---------- 音频时长 ----------
 
     def _probe_duration_sync(self, path: Path) -> float:
         key = str(path)
-        cached = self._duration_cache.get(key)
-        if cached:
-            self._duration_cache.move_to_end(key)
-            return cached
+        with self._duration_lock:
+            cached = self._duration_cache.get(key)
+            if cached:
+                self._duration_cache.move_to_end(key)
+                return cached
 
         duration = 0.0
         if self.ffprobe:
@@ -137,17 +152,25 @@ class AudioService:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"[OurNotes] ffmpeg 探测时长失败: {exc}")
 
-        if duration <= 0 and PYDUB_AVAILABLE and AudioSegment is not None:
+        # 仅在系统无 ffmpeg/ffprobe 时才回退 pydub 探测，避免损坏文件触发整曲 PCM 内存解码。
+        if (
+            duration <= 0
+            and not self.ffmpeg
+            and not self.ffprobe
+            and PYDUB_AVAILABLE
+            and AudioSegment is not None
+        ):
             try:
                 duration = float(len(AudioSegment.from_file(str(path))) / 1000.0)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"[OurNotes] pydub 探测时长失败: {exc}")
 
         if duration > 0:
-            self._duration_cache[key] = duration
-            self._duration_cache.move_to_end(key)
-            while len(self._duration_cache) > self._DURATION_CACHE_MAX:
-                self._duration_cache.popitem(last=False)
+            with self._duration_lock:
+                self._duration_cache[key] = duration
+                self._duration_cache.move_to_end(key)
+                while len(self._duration_cache) > self._DURATION_CACHE_MAX:
+                    self._duration_cache.popitem(last=False)
         return duration
 
     # ---------- 截取 ----------
@@ -224,15 +247,15 @@ class AudioService:
         if total_duration <= 0:
             total_duration = 180.0
 
-        clip_duration = max(3.0, float(self.config.get("clip_duration_seconds", 10) or 10))
+        clip_duration = max(3.0, self._config_float(self.config, "clip_duration_seconds", 10.0))
         speed = float(speed or 1.0)
         source_duration = clip_duration * max(1.0, speed)
         if source_duration > total_duration:
             source_duration = total_duration
             clip_duration = source_duration / max(1.0, speed)
 
-        ratio_min = float(self.config.get("clip_start_ratio_min", 0.08) or 0.08)
-        ratio_max = float(self.config.get("clip_start_ratio_max", 0.72) or 0.72)
+        ratio_min = self._config_float(self.config, "clip_start_ratio_min", 0.08)
+        ratio_max = self._config_float(self.config, "clip_start_ratio_max", 0.72)
         ratio_min = max(0.0, min(ratio_min, 0.95))
         ratio_max = max(ratio_min, min(ratio_max, 0.98))
         start_seconds = total_duration * random.uniform(ratio_min, ratio_max)
@@ -278,6 +301,14 @@ class AudioService:
                 output_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            # 若 ffmpeg 与 pydub 均无法解码，删除可能损坏的本地音频缓存供下次重新拉取。
+            with self._duration_lock:
+                self._duration_cache.pop(str(audio_path), None)
+            invalidator = getattr(self.assets, "invalidate_cache", None)
+            if callable(invalidator):
+                removed = await asyncio.to_thread(invalidator, audio_key)
+                if removed:
+                    logger.warning(f"[OurNotes] 已清理可能损坏的音频缓存: {audio_key}")
             return None
         return str(output_path)
 
@@ -285,7 +316,7 @@ class AudioService:
 
     def get_random_mode(self) -> tuple[float, bool, int, str]:
         """返回 (倍速, 倒放, 分数, 展示文本)。"""
-        decay = float(self.config.get("random_mode_decay_factor", 0.75) or 0.75)
+        decay = self._config_float(self.config, "random_mode_decay_factor", 0.75)
         options = [
             (1.0, False, 1, "普通"),
             (2.0, False, 2, "2倍速"),
@@ -316,4 +347,5 @@ class AudioService:
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None
-        self._duration_cache.clear()
+        with self._duration_lock:
+            self._duration_cache.clear()

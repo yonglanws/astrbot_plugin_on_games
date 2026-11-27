@@ -96,9 +96,15 @@ class BindingAdapter:
     def _connect_readonly(db_path: str) -> sqlite3.Connection:
         uri = Path(db_path).resolve().as_uri()
         separator = "&" if "?" in uri else "?"
-        return sqlite3.connect(
-            f"{uri}{separator}mode=ro", uri=True, timeout=2.0
+        conn = sqlite3.connect(
+            f"{uri}{separator}mode=ro", uri=True, timeout=5.0
         )
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            conn.close()
+            raise
+        return conn
 
     def _inspect_db(self, db_path: str) -> dict[str, Any]:
         """只读检查数据库；任何异常都收敛为 ready=False，不抛出。"""
