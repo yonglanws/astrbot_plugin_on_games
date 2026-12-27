@@ -37,6 +37,7 @@ _OFFLINE_HOSTS = frozenset(
         "raw.githubusercontent.com",
         "raw.gitmirror.com",
         "assets.bdon.moe",
+        "storage-next.bdon.moe",
     }
 )
 

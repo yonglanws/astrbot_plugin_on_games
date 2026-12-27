@@ -32,8 +32,8 @@
   "asset_base_url": {
     "description": "资源服务器地址",
     "type": "string",
-    "default": "https://assets.bdon.moe",
-    "hint": "MoeNotes 资源站根地址，默认国服简中源。末尾不要加 /。"
+    "default": "https://storage-next.bdon.moe/moenotes-assets/current",
+    "hint": "MoeNotes 资源站根地址，默认 storage-next 资源源（搭配 asset_language 使用）。末尾不要加 /。"
   },
   "asset_language": {
     "description": "资源语言",

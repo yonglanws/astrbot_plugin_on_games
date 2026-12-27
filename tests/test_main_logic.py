@@ -149,7 +149,7 @@ def _config(**overrides) -> dict:
         "request_timeout": 90,
         "download_retries": 3,
         "download_concurrency": 4,
-        "asset_base_url": "https://assets.bdon.moe",
+        "asset_base_url": "https://storage-next.bdon.moe/moenotes-assets/current",
         "asset_language": "zh-Hans",
         "prefetch_assets": False,
         "prefetch_concurrency": 2,

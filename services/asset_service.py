@@ -3,9 +3,9 @@
 资源 URL 规则（与 moenotes 源码一致）：
     {asset_base_url}[/{region}]/{language}/{key}
 例如：
-    https://assets.bdon.moe/zh-Hans/MemberCard/69/member_full/member_full.webp
-    https://assets.bdon.moe/zh-Hans/Image/Jacket/jkt_001_100001/jkt_001_100001.webp
-    https://assets.bdon.moe/zh-Hans/Cri/Sound/M_Mayoiuta/M_Mayoiuta.m4a
+    https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/69/member_full/member_full.webp
+    https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Image/Jacket/jkt_001_100001/jkt_001_100001.webp
+    https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/Cri/Sound/M_Mayoiuta/M_Mayoiuta.m4a
 
 Cloudflare 首次回源可能较慢，之后边缘缓存会很快。插件侧再做一层磁盘缓存，
 并通过后台预热把曲绘/完整卡面提前拉下来，避免玩家开局时等待。
@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 from .http_client import HttpClient
 
-DEFAULT_ASSET_BASE = "https://assets.bdon.moe"
+DEFAULT_ASSET_BASE = "https://storage-next.bdon.moe/moenotes-assets/current"
 DEFAULT_ASSET_LANGUAGE = "zh-Hans"
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 40 * 1024 * 1024

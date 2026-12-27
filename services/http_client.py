@@ -3,7 +3,7 @@
 这个游戏的两类网络资源特征不同：
 - master 数据托管在 GitHub，国内直连 raw.githubusercontent.com 往往很慢，
   因此优先使用 jsDelivr CDN，再回退 GitHub raw / 镜像。
-- 卡面、曲绘、音频托管在 Cloudflare（assets.bdon.moe）。首次请求需要回源，
+- 卡面、曲绘、音频托管在 Cloudflare（storage-next.bdon.moe）。首次请求需要回源，
   之后 CF 边缘节点会缓存；插件侧再做磁盘缓存，保证同一资源只下载一次。
 
 所有下载都使用同一个 aiohttp 连接池（keep-alive），避免每张图重新建连。

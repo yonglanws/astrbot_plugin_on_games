@@ -29,7 +29,7 @@ def _config(**overrides) -> dict:
         "request_timeout": 90,
         "download_retries": 3,
         "download_concurrency": 4,
-        "asset_base_url": "https://assets.bdon.moe",
+        "asset_base_url": "https://storage-next.bdon.moe/moenotes-assets/current",
         "asset_language": "zh-Hans",
         "prefetch_concurrency": 2,
         "asset_cache_max_mb": 1024,
@@ -166,7 +166,7 @@ async def test_asset_download_and_cache(tmp_path):
         assert again and again == cached.read_bytes()
 
         assert assets.get_url(member_key).startswith(
-            "https://assets.bdon.moe/zh-Hans/MemberCard/"
+            "https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans/MemberCard/"
         )
     finally:
         await assets.close()
@@ -362,7 +362,7 @@ def test_config_schema():
         "quick_entries",
     }
     assert required <= set(schema)
-    assert schema["asset_base_url"]["default"] == "https://assets.bdon.moe"
+    assert schema["asset_base_url"]["default"] == "https://storage-next.bdon.moe/moenotes-assets/current"
     assert schema["asset_language"]["default"] == "zh-Hans"
     assert set(schema["card_effects"]["items"]) == {
         "light_blur",

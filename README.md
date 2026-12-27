@@ -70,7 +70,7 @@ OurNotes 三合一娱乐插件：**猜歌、猜卡面、猜曲绘**
 
 ### 资源
 
-资源源默认 `https://assets.bdon.moe/zh-Hans`（`asset_base_url` + `asset_language` 可改）：
+资源源默认 `https://storage-next.bdon.moe/moenotes-assets/current/zh-Hans`（`asset_base_url` + `asset_language` 可改）：
 
 | 类型 | 路径 |
 | --- | --- |
@@ -146,7 +146,7 @@ OurNotes 三合一娱乐插件：**猜歌、猜卡面、猜曲绘**
 | `request_timeout` | 60 | 单次请求超时（秒） |
 | `download_concurrency` | 4 | 同时下载连接数，建议 3–6 |
 | `download_retries` | 3 | 超时/429/5xx 的重试次数（指数退避） |
-| `asset_base_url` | `https://assets.bdon.moe` | 资源站根地址 |
+| `asset_base_url` | `https://storage-next.bdon.moe/moenotes-assets/current` | 资源站根地址 |
 | `asset_language` | `zh-Hans` | 卡面/曲绘文字语言 |
 | `prefetch_assets` | `false` | 启动后后台预热曲绘与完整卡面（默认关闭以避免启动风暴） |
 | `prefetch_concurrency` | 3 | 预热并发数 |
