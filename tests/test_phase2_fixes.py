@@ -918,3 +918,68 @@ def test_thread_safe_lru_caches(tmp_path: Path):
     assert not errors, errors
     assert len(img_svc._font_cache) <= img_svc._font_cache_max
     assert len(audio_svc._duration_cache) <= 16
+
+
+@pytest.mark.asyncio
+async def test_waiter_send_error_does_not_abort_and_bonus_calls_keep(tmp_path: Path, monkeypatch):
+    """Wrong-answer send failure must not abort the round; first win calls keep() and sends notice."""
+    assert plugin_main.PLUGIN_VERSION == "1.1.0"
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, reward_valid_time=2)
+    try:
+        clip_file = tmp_path / "dummy.mp3"
+        clip_file.write_bytes(b"ID3dummy")
+        opt_file = tmp_path / "opts.png"
+        Image.new("RGB", (20, 20)).save(opt_file)
+
+        async def _fake_prepare(mode_key: str):
+            opts = plugin.songs[:12]
+            return (opts[0], str(clip_file), 1, "guess_song_normal", "普通", opts, 1, str(opt_file)), None
+
+        async def _noop_reveal(event, round_data):
+            return None
+
+        monkeypatch.setattr(plugin, "_prepare_song_round", _fake_prepare)
+        monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
+
+        sent_notices: list[str] = []
+        kept_timeouts: list[int] = []
+
+        class _FlakyWrongEvent(_RichEvent):
+            async def send(self, res):
+                raise RuntimeError("transient network error")
+
+        class _RecordingWinEvent(_RichEvent):
+            async def send(self, res):
+                if isinstance(res, tuple) and res[0] == "plain":
+                    sent_notices.append(res[1])
+
+        wrong_ev = _FlakyWrongEvent("2", user_id="20001", name="甲", group="777")
+        win_ev = _RecordingWinEvent("1", user_id="20002", name="乙", group="777")
+
+        def _seq_waiter(timeout=30, **kwargs):
+            def deco(func):
+                async def wrapper(event, session_filter=None, **kw):
+                    class _Ctrl:
+                        def keep(self, timeout=0):
+                            kept_timeouts.append(timeout)
+
+                        def stop(self):
+                            pass
+
+                    ctrl = _Ctrl()
+                    await func(ctrl, wrong_ev)
+                    await func(ctrl, win_ev)
+
+                return wrapper
+
+            return deco
+
+        monkeypatch.setattr(plugin_main, "session_waiter", _seq_waiter)
+        initiator = _RichEvent("on猜歌", user_id="10001", name="发起者", group="777")
+        outputs = [item async for item in plugin._guess_song_impl(initiator, "normal")]
+
+        assert any(isinstance(x, tuple) and x[0] == "plain" and "乙答对了" in x[1] for x in outputs), outputs
+        assert kept_timeouts == [3]
+        assert any("乙" in t and "秒内仍可补答" in t for t in sent_notices), sent_notices
+    finally:
+        await plugin.terminate()

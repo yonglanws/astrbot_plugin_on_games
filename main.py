@@ -104,7 +104,7 @@ except ImportError:  # 以脚本方式加载（单测）时
 PLUGIN_NAME = "astrbot_plugin_on_games"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "OurNotes/MoeNotes 猜歌、猜卡面、猜曲绘三合一娱乐插件"
-PLUGIN_VERSION = "1.0.7"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_on_games"
 
 # 开局准备阶段总超时与答案揭示图超时（秒），防止慢源长时间锁死群会话
@@ -1200,6 +1200,16 @@ class OnGamesPlugin(Star):  # type: ignore
         if path:
             await event.send(event.chain_result([Comp.Image(file=str(path))]))
 
+    async def _safe_send_plain(
+        self, event: AstrMessageEvent, text: str
+    ) -> bool:
+        try:
+            await event.send(event.plain_result(text))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[OurNotes] 发送提示消息失败: {exc}")
+            return False
+
     async def _send_reveal_image(
         self, event: AstrMessageEvent, round_data: Round
     ) -> None:
@@ -1512,6 +1522,12 @@ class OnGamesPlugin(Star):  # type: ignore
                         score_to_add = score
                         correct_players[key] = {"name": user_name, "score": score}
                         if reward_valid_time > 0:
+                            if hasattr(controller, "keep"):
+                                try:
+                                    controller.keep(timeout=reward_valid_time + 1)
+                                except Exception:
+                                    pass
+
                             async def stop_after_delay():
                                 nonlocal round_closed
                                 try:
@@ -1525,6 +1541,11 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜歌延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
+                            if not is_official:
+                                await self._safe_send_plain(
+                                    answer_event,
+                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
+                                )
                         else:
                             round_closed = True
                             should_stop_after_db = True
@@ -1561,8 +1582,8 @@ class OnGamesPlugin(Star):  # type: ignore
 
                 if not is_correct and not is_official and first_correct_time is None:
                     rem = max(0, guesses_per_user - user_guess_counts[key])
-                    await answer_event.send(
-                        answer_event.plain_result(f"❌ 不对哦（剩余 {rem} 次机会）")
+                    await self._safe_send_plain(
+                        answer_event, f"❌ 不对哦（剩余 {rem} 次机会）"
                     )
 
                 if should_stop_after_db:
@@ -1843,6 +1864,12 @@ class OnGamesPlugin(Star):  # type: ignore
                         total_guesses += 1
                         any_genuine_attempt = True
                         if reward_valid_time > 0:
+                            if hasattr(controller, "keep"):
+                                try:
+                                    controller.keep(timeout=reward_valid_time + 1)
+                                except Exception:
+                                    pass
+
                             async def stop_after_delay():
                                 nonlocal round_closed
                                 try:
@@ -1856,6 +1883,11 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜卡面延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
+                            if not is_official:
+                                await self._safe_send_plain(
+                                    answer_event,
+                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
+                                )
                         else:
                             round_closed = True
                             controller.stop()
@@ -1872,8 +1904,8 @@ class OnGamesPlugin(Star):  # type: ignore
                     total_guesses += 1
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
-                        await answer_event.send(
-                            answer_event.plain_result(f"❌ 不是「{answer_text}」哦。")
+                        await self._safe_send_plain(
+                            answer_event, f"❌ 不是「{answer_text}」哦。"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
@@ -2173,6 +2205,12 @@ class OnGamesPlugin(Star):  # type: ignore
                         total_guesses += 1
                         any_genuine_attempt = True
                         if reward_valid_time > 0:
+                            if hasattr(controller, "keep"):
+                                try:
+                                    controller.keep(timeout=reward_valid_time + 1)
+                                except Exception:
+                                    pass
+
                             async def stop_after_delay():
                                 nonlocal round_closed
                                 try:
@@ -2186,6 +2224,11 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜曲绘延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
+                            if not is_official:
+                                await self._safe_send_plain(
+                                    answer_event,
+                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
+                                )
                         else:
                             round_closed = True
                             controller.stop()
@@ -2202,8 +2245,8 @@ class OnGamesPlugin(Star):  # type: ignore
                     total_guesses += 1
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
-                        await answer_event.send(
-                            answer_event.plain_result(f"❌ 不是《{answer_text}》哦。")
+                        await self._safe_send_plain(
+                            answer_event, f"❌ 不是《{answer_text}》哦。"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
