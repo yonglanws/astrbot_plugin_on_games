@@ -32,7 +32,7 @@ _MAX_LABEL_CHARS = 14
 _MAX_ROWS = 5
 _MAX_PER_ROW = 5
 
-_QQ_MD_ESCAPE_CHARS = frozenset("\\*_~`>#!|")
+_QQ_MD_ESCAPE_CHARS = frozenset("\\*_~`>#|")
 _QQ_MD_REPLACEMENTS = str.maketrans({"[": "［", "]": "］"})
 _HTTP_ERR_RE = re.compile(r"(?<!\d)(?:400|403|304)(?!\d)")
 _MESSAGE_SCOPED_CODE_RE = re.compile(r"(?<!\d)(?:40054\d{3}|400340\d{2})(?!\d)")
