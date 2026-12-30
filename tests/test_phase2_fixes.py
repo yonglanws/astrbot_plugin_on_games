@@ -1196,3 +1196,101 @@ async def test_on_games_hot_reload_preserves_round_cooldown_and_recent(tmp_path:
         assert any(isinstance(x, tuple) and "阿明答对了" in x[1] for x in win_ev.sent), win_ev.sent
     finally:
         await p2.terminate()
+
+
+@pytest.mark.asyncio
+async def test_on_games_official_filter_and_bonus_watchdog_settlement(tmp_path: Path, monkeypatch):
+    import time
+
+    sid = "qq_official:GroupMessage:777"
+    p = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        reward_valid_time=1,
+        game_cooldown_seconds=0,
+    )
+    p._data_ready = True
+    card = p.cards[0]
+    char_name = card.get("character_name") or "高松灯"
+    p._character_alias_map.setdefault(_normalize_test_key(char_name), set()).add(int(card.get("character_id") or 1))
+    card["character_id"] = int(card.get("character_id") or 1)
+    card["character_name"] = char_name
+
+    async def _noop_reveal(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(p, "_send_reveal_image", _noop_reveal)
+
+    def _mk_off(msg: str, msg_id: str, *, at_bot: bool = True):
+        ev = _RichEvent(msg, user_id="u_off", name="小灯", group="777", platform="qq_official")
+        ev.message_obj.message_id = msg_id
+        ev.message_obj.message = [plugin_main.Comp.At(qq="999999")] if at_bot else []
+        ev.is_at_or_wake_command = at_bot
+        return ev
+
+    start_ev = _mk_off("on猜卡面", "on_start")
+    rd = plugin_main.Round(
+        game=plugin_main.GAME_CARD,
+        score=2,
+        card=card,
+        display_answer=char_name,
+    )
+    p._register_round(
+        sid,
+        {
+            "game": plugin_main.GAME_CARD,
+            "session_id": sid,
+            "umo": sid,
+            "is_official": True,
+            "score": 2,
+            "effect_name": "",
+            "card": card,
+            "display_answer": char_name,
+            "reveal_key": "",
+            "reveal_fallback_key": "",
+            "initiator_id": "u_off",
+            "initiator_name": "小灯",
+            "initiator_platform": "qq_official",
+            "max_guess_attempts": 10,
+            "reward_valid_time": 1,
+            "deadline_ts": time.time() + 30.0,
+            "first_correct_time": None,
+            "bonus_deadline_ts": 0.0,
+            "recorded_attempts": [],
+            "failed_attempters": [],
+            "correct_players": {},
+            "total_guesses": 0,
+            "any_genuine_attempt": False,
+        },
+        rd,
+        event=start_ev,
+    )
+
+    flt = plugin_main.OnGameInputFilter()
+    assert flt.filter(_mk_off(char_name, "f1")) is True
+    assert flt.filter(_mk_off(f"/答  {char_name}", "f2")) is True
+    assert flt.filter(_mk_off(char_name, "f3", at_bot=False)) is False
+    assert flt.filter(_mk_off("退出本局", "f4", at_bot=False)) is True
+
+    win_ev = _mk_off(f"/答  {char_name}", "on_win")
+    try:
+        handled, _ = await p._handle_round_input(win_ev)
+        assert handled is True
+        assert p._rounds[sid]["first_correct_time"] is not None
+        assert not win_ev.sent
+
+        picked = p._pick_settlement_event(sid)
+        assert picked is win_ev
+        out = await p._finalize_round(sid, event=picked, reason="bonus") or ""
+        assert "小灯答对了（+2 分）" in out
+        assert win_ev.sent
+        assert sid not in p._round_events
+        stats = p.db.get_user_game_stats("u_off", "qq_official", "card")
+        assert stats and stats[0] == 2 and stats[2] == 1, stats
+    finally:
+        await p.terminate()
+
+
+def _normalize_test_key(s: str) -> str:
+    return plugin_main._normalize_answer(s)
+

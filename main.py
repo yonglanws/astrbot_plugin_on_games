@@ -389,7 +389,8 @@ class OnGameInputFilter(_OnCustomFilterBase):  # type: ignore[misc]
             if game == GAME_JACKET:
                 return plugin._is_known_song_answer(ans)
             return False
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"[OurNotes] 输入过滤器异常: {exc}")
             return False
 
 
@@ -472,6 +473,7 @@ class OnGamesPlugin(Star):  # type: ignore
         self.last_game_end_time: dict[str, float] = {}
         self.game_sessions: dict[str, Round] = {}
         self._rounds: dict[str, dict] = {}
+        self._round_events: dict[str, list[tuple[float, AstrMessageEvent]]] = {}
         self._runtime_restored = False
         self._recent_ids: dict[tuple[str, str], deque[int]] = {}
         self._pick_session_var: ContextVar[str] = ContextVar("on_games_pick_session", default="")
@@ -646,6 +648,7 @@ class OnGamesPlugin(Star):  # type: ignore
         self._cleanup_task = None
         self._watchdog_task = None
         self._rounds.clear()
+        self._round_events.clear()
         self.active_sessions.clear()
         self.session_locks.clear()
         self.game_sessions.clear()
@@ -1490,6 +1493,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 sid_s = str(sid)
                 if sid_s in self._rounds:
                     continue
+                r["reloaded"] = True
                 self._rounds[sid_s] = r
                 self.active_sessions.add(sid_s)
                 self.game_sessions[sid_s] = self._build_round_obj(r)
@@ -1502,10 +1506,49 @@ class OnGamesPlugin(Star):  # type: ignore
         if self._watchdog_event is not None:
             self._watchdog_event.set()
 
-    def _register_round(self, session_id: str, state: dict, round_data: Round) -> None:
+    def _remember_round_event(self, session_id: str, event: Optional[AstrMessageEvent]) -> None:
+        if event is None:
+            return
+        bucket = self._round_events.setdefault(session_id, [])
+        msg_obj = getattr(event, "message_obj", None)
+        msg_id = str(getattr(msg_obj, "message_id", "") or "").strip() if msg_obj is not None else ""
+        bucket[:] = [
+            (ts, ev)
+            for ts, ev in bucket
+            if ev is not event
+            and not (
+                msg_id
+                and str(getattr(getattr(ev, "message_obj", None), "message_id", "") or "").strip() == msg_id
+            )
+        ]
+        bucket.append((time.time(), event))
+        if len(bucket) > 6:
+            del bucket[:-6]
+
+    def _pick_settlement_event(self, session_id: str) -> Optional[AstrMessageEvent]:
+        bucket = self._round_events.get(session_id)
+        if not bucket:
+            return None
+        r = self._rounds.get(session_id)
+        is_off = bool(r and r.get("is_official"))
+        now = time.time()
+        for ts, ev in reversed(bucket):
+            if not is_off or (now - ts) < 270.0:
+                return ev
+        return None
+
+    def _register_round(
+        self,
+        session_id: str,
+        state: dict,
+        round_data: Round,
+        *,
+        event: Optional[AstrMessageEvent] = None,
+    ) -> None:
         self._rounds[session_id] = state
         self.active_sessions.add(session_id)
         self.game_sessions[session_id] = round_data
+        self._remember_round_event(session_id, event)
         self._save_runtime_state()
         self._wake_watchdog()
 
@@ -1533,7 +1576,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 for sid, reason in due:
                     if self._stopping:
                         break
-                    await self._finalize_round(sid, reason=reason)
+                    settle_ev = self._pick_settlement_event(sid)
+                    await self._finalize_round(sid, event=settle_ev, reason=reason)
                 await asyncio.sleep(0.4)
             except asyncio.CancelledError:
                 raise
@@ -1545,8 +1589,9 @@ class OnGamesPlugin(Star):  # type: ignore
         self, r: dict, result_text: str, round_data: Round
     ) -> None:
         if r.get("is_official"):
+            tag = "重载后结算" if r.get("reloaded") else "结算跳过"
             logger.info(
-                f"[OurNotes] 官机对局 {r.get('session_id')} 重载后超时结算（无可用被动回复 msg_id，战绩已落库）"
+                f"[OurNotes] 官机对局 {r.get('session_id')} {tag}（无可用被动回复 msg_id，战绩已落库）"
             )
             return
         send_fn = getattr(self.context, "send_message", None)
@@ -1594,6 +1639,7 @@ class OnGamesPlugin(Star):  # type: ignore
             r = self._rounds.pop(session_id, None)
             if r is None:
                 return None
+            self._round_events.pop(session_id, None)
             self.active_sessions.discard(session_id)
             self.game_sessions.pop(session_id, None)
             self.last_game_end_time[session_id] = time.time()
@@ -1720,6 +1766,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 user_id, platform = await self._get_account_identity(answer_event)
                 if self._is_event_user_blacklisted(answer_event, user_id):
                     return True, None
+                self._remember_round_event(session_id, answer_event)
                 key = encode_user_key(user_id, platform)
                 correct_players = r.setdefault("correct_players", {})
                 if key in correct_players:
@@ -1801,6 +1848,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 user_id, platform = await self._get_account_identity(answer_event)
                 if self._is_event_user_blacklisted(answer_event, user_id):
                     return True, None
+                self._remember_round_event(session_id, answer_event)
                 key = encode_user_key(user_id, platform)
                 correct_players = r.setdefault("correct_players", {})
                 if key in correct_players:
@@ -2118,7 +2166,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 "total_guesses": 0,
                 "any_genuine_attempt": False,
             }
-            self._register_round(session_id, state, round_data)
+            self._register_round(session_id, state, round_data, event=event)
             return
         finally:
             if session_id not in self._rounds:
@@ -2282,7 +2330,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 "total_guesses": 0,
                 "any_genuine_attempt": False,
             }
-            self._register_round(session_id, state, round_data)
+            self._register_round(session_id, state, round_data, event=event)
             return
         finally:
             if session_id not in self._rounds:
@@ -2431,7 +2479,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 "total_guesses": 0,
                 "any_genuine_attempt": False,
             }
-            self._register_round(session_id, state, round_data)
+            self._register_round(session_id, state, round_data, event=event)
             return
         finally:
             if session_id not in self._rounds:
