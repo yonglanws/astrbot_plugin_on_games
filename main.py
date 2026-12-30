@@ -91,8 +91,22 @@ except ImportError:  # 以脚本方式加载（单测）时
 
 try:
     from .services.html_renderer import HtmlRenderer
+    from .services.qq_buttons import (
+        NativeKeyboardSender,
+        can_use_native_keyboard,
+        menu_or_score_buttons,
+        round_intro_buttons,
+        round_settlement_buttons,
+    )
 except ImportError:
     from services.html_renderer import HtmlRenderer  # type: ignore
+    from services.qq_buttons import (  # type: ignore
+        NativeKeyboardSender,
+        can_use_native_keyboard,
+        menu_or_score_buttons,
+        round_intro_buttons,
+        round_settlement_buttons,
+    )
 
 try:
     from .binding_adapter import BindingAdapter
@@ -358,6 +372,7 @@ class OnGamesPlugin(Star):  # type: ignore
             self._get_display_name,
         )
         self.html_renderer = HtmlRenderer(Path(__file__).parent / "templates")
+        self.qq_buttons = NativeKeyboardSender()
 
         # --- 题库索引 ---
         self.songs: list[dict] = []
@@ -1186,13 +1201,43 @@ class OnGamesPlugin(Star):  # type: ignore
         self,
         event: AstrMessageEvent,
         intro_text: str,
+        *,
+        options_count: int = 0,
     ) -> None:
         if self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME:
+            if bool(self.config.get("native_buttons_enabled", True)) and can_use_native_keyboard(event):
+                sent = await self.qq_buttons.send_text(
+                    self.context,
+                    event,
+                    intro_text,
+                    round_intro_buttons(options_count=options_count),
+                )
+                if sent:
+                    return
             await self._send_markdown_text(
                 event, self._append_official_buttons(intro_text, event)
             )
         else:
             await event.send(event.plain_result(intro_text))
+
+    async def _send_official_settlement(
+        self,
+        event: AstrMessageEvent,
+        game: str,
+        result_text: str,
+    ) -> None:
+        if bool(self.config.get("native_buttons_enabled", True)) and can_use_native_keyboard(event):
+            sent = await self.qq_buttons.send_text(
+                self.context,
+                event,
+                result_text,
+                round_settlement_buttons(game, self._get_quick_entries()),
+            )
+            if sent:
+                return
+        footer = self._build_footer(event, game)
+        md = result_text + ("\n" + "\n".join(footer) if footer else "")
+        await self._send_markdown_text(event, md)
 
     async def _send_image_path(
         self, event: AstrMessageEvent, path: Optional[str]
@@ -1437,7 +1482,7 @@ class OnGamesPlugin(Star):  # type: ignore
             # 发送音频 → 开局文字 → 选项图
             try:
                 await event.send(event.chain_result([Comp.Record(file=str(clip_path))]))
-                await self._send_intro(event, intro)
+                await self._send_intro(event, intro, options_count=len(options))
                 await self._send_image_path(event, options_image_path)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜歌发送失败: {exc}", exc_info=True)
@@ -1639,12 +1684,8 @@ class OnGamesPlugin(Star):  # type: ignore
             else:
                 result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
 
-            footer = self._build_footer(event, GAME_SONG)
-            if footer:
-                result_text += "\n" + "\n".join(footer)
-
             if is_official:
-                await self._send_markdown_text(event, result_text)
+                await self._send_official_settlement(event, GAME_SONG, result_text)
             else:
                 yield event.plain_result(result_text)
 
@@ -1999,12 +2040,8 @@ class OnGamesPlugin(Star):  # type: ignore
             else:
                 result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
 
-            footer = self._build_footer(event, GAME_CARD)
-            if footer:
-                result_text += "\n" + "\n".join(footer)
-
             if is_official:
-                await self._send_markdown_text(event, result_text)
+                await self._send_official_settlement(event, GAME_CARD, result_text)
             else:
                 yield event.plain_result(result_text)
 
@@ -2327,12 +2364,8 @@ class OnGamesPlugin(Star):  # type: ignore
             else:
                 result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
 
-            footer = self._build_footer(event, GAME_JACKET)
-            if footer:
-                result_text += "\n" + "\n".join(footer)
-
             if is_official:
-                await self._send_markdown_text(event, result_text)
+                await self._send_official_settlement(event, GAME_JACKET, result_text)
             else:
                 yield event.plain_result(result_text)
 
@@ -2396,6 +2429,18 @@ class OnGamesPlugin(Star):  # type: ignore
             "【当前启用的猜曲绘效果】\n"
             f"{jacket_effects}"
         )
+        if (
+            self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+            and bool(self.config.get("native_buttons_enabled", True))
+            and can_use_native_keyboard(event)
+        ):
+            if await self.qq_buttons.send_text(
+                self.context,
+                event,
+                help_text,
+                menu_or_score_buttons(self._get_quick_entries()),
+            ):
+                return
         yield event.plain_result(help_text)
 
     # ---------- 分数 ----------
@@ -2529,7 +2574,20 @@ class OnGamesPlugin(Star):  # type: ignore
             )
             lines.append(f"📅 今日剩余: {max(0, daily_limit - plays)}次")
 
-        yield event.plain_result("\n".join(lines))
+        score_text = "\n".join(lines)
+        if (
+            self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+            and bool(self.config.get("native_buttons_enabled", True))
+            and can_use_native_keyboard(event)
+        ):
+            if await self.qq_buttons.send_text(
+                self.context,
+                event,
+                score_text,
+                menu_or_score_buttons(self._get_quick_entries(), game=game),
+            ):
+                return
+        yield event.plain_result(score_text)
 
     # ---------- 排行榜 ----------
 

@@ -983,3 +983,54 @@ async def test_waiter_send_error_does_not_abort_and_bonus_calls_keep(tmp_path: P
         assert not any("答对了" in t or "猜中了" in t for t in sent_notices), sent_notices
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_native_qq_buttons_strip_on_prefix_and_send_md_first(tmp_path: Path, monkeypatch):
+    """OurNotes QQ Official buttons must strip 'on' prefix and send msg_type=2 + keyboard first."""
+    from services.qq_buttons import (
+        NativeKeyboardSender,
+        build_keyboard_payload,
+        menu_or_score_buttons,
+        round_intro_buttons,
+        round_settlement_buttons,
+    )
+
+    intro_p = build_keyboard_payload(round_intro_buttons(options_count=12))
+    assert intro_p is not None and len(intro_p["content"]["rows"]) == 4
+    assert intro_p["content"]["rows"][3]["buttons"][0]["action"]["data"] == "/退出本局"
+
+    for rows in (
+        round_settlement_buttons("song", ["on猜歌", "猜卡面", "on猜曲绘"]),
+        menu_or_score_buttons(["on猜歌", "on猜卡面", "on猜曲绘"]),
+        menu_or_score_buttons(["猜歌"], game="card"),
+    ):
+        pl = build_keyboard_payload(rows)
+        assert pl is not None
+        for row in pl["content"]["rows"]:
+            for btn in row["buttons"]:
+                assert not btn["action"]["data"].lstrip("/").lower().startswith("on"), btn
+                assert not btn["render_data"]["label"].lower().startswith("on"), btn
+                assert btn["action"]["type"] == 2
+
+    calls: list[dict] = []
+
+    class _FakeApi:
+        async def post_group_message(self, **kw):
+            calls.append(kw)
+            return {"id": "m1"}
+
+    class _FakeOfficialEv:
+        unified_msg_origin = "qq_official:GroupMessage:G9"
+        bot = type("Bot", (), {"api": _FakeApi()})()
+        message_obj = type("MO", (), {"message_id": "mid9", "raw_message": None})()
+        def get_platform_name(self): return "qq_official"
+        def get_platform_id(self): return "p9"
+        def get_self_id(self): return "b9"
+        def get_group_id(self): return "G9"
+
+    sender = NativeKeyboardSender()
+    assert await sender.send_text(None, _FakeOfficialEv(), "结算", round_settlement_buttons("song", ["猜歌", "猜卡面", "猜曲绘"])) is True
+    assert len(calls) == 1
+    assert calls[0]["msg_type"] == 2
+    assert "keyboard" in calls[0]

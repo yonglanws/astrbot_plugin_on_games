@@ -485,5 +485,10 @@
     "description": "单次 t2i 渲染超时（秒）",
     "type": "float",
     "default": 25.0
+  },
+  "native_buttons_enabled": {
+    "description": "QQ 官方机器人启用原生指令按钮（inline keyboard，失败自动回退 markdown/纯文本）",
+    "type": "bool",
+    "default": true
   }
 }
