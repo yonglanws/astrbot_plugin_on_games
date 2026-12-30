@@ -9,6 +9,7 @@ import asyncio
 import base64
 import io
 import re
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -49,6 +50,28 @@ _DEFAULT_OPTIONS = {
     "viewport_width": 860,
     "viewport_height": 200,
 }
+
+_RENDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_render_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _RENDER_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RENDER_LOCKS[loop] = lock
+    return lock
+
+
+def _is_blank_image(path: Path) -> bool:
+    """检测远端 t2i 在并发下偶发返回的纯白/纯色空图。"""
+    try:
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            extrema = rgb.getextrema()
+            return all((hi - lo) <= 3 for lo, hi in extrema)
+    except Exception:
+        return False
 
 
 def escape_remote_jinja(html: str) -> str:
@@ -119,23 +142,44 @@ class HtmlRenderer:
 
         opts = dict(_DEFAULT_OPTIONS)
         opts["viewport_width"] = int(viewport_width)
-        try:
+        lock = _get_render_lock()
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
             try:
-                coro = html_render_func(html, {}, return_url=False, options=opts, umo=umo)
-            except TypeError:
-                coro = html_render_func(html, {}, return_url=False, options=opts)
-            result = await asyncio.wait_for(coro, timeout=max(5.0, float(timeout)))
-            if not result:
-                return None
-            res_str = str(result)
-            if res_str.startswith(("http://", "https://")) or Path(res_str).is_file():
+                async with lock:
+                    try:
+                        coro = html_render_func(html, {}, return_url=False, options=opts, umo=umo)
+                    except TypeError:
+                        coro = html_render_func(html, {}, return_url=False, options=opts)
+                    result = await asyncio.wait_for(coro, timeout=max(5.0, float(timeout)))
+                if not result:
+                    return None
+                res_str = str(result)
+                if res_str.startswith(("http://", "https://")):
+                    return res_str
+                res_path = Path(res_str)
+                if not res_path.is_file():
+                    return None
+                is_blank = await asyncio.to_thread(_is_blank_image, res_path)
+                if is_blank:
+                    logger.warning(
+                        f"[OurNotes] t2i 返回纯色空图 ({template_name}, 第 {attempt}/{max_attempts} 次): {res_path.name}"
+                    )
+                    try:
+                        res_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if attempt < max_attempts:
+                        await asyncio.sleep(0.2)
+                        continue
+                    return None
                 return res_str
-            return None
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(f"[OurNotes] t2i 渲染 {template_name} 失败，回退 Pillow: {type(exc).__name__}: {exc}")
-            return None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[OurNotes] t2i 渲染 {template_name} 失败，回退 Pillow: {type(exc).__name__}: {exc}")
+                return None
+        return None
 
     @staticmethod
     def build_options_data(
