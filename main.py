@@ -200,6 +200,13 @@ def _command_aliases(*names: str) -> set[str]:
 _CJK_NAME_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
 
 
+def _strip_answer_prefix(text: str) -> str:
+    s = str(text or "").strip()
+    if len(s) >= 2 and s[0] == "答" and s[1] in (" ", "　", ":", "："):
+        return s[2:].strip()
+    return s
+
+
 class GameSessionFilter(SessionFilter):
     """只接收同一会话（群/私聊）中属于本轮游戏的有效作答或退出控制消息。
 
@@ -308,7 +315,7 @@ class GameSessionFilter(SessionFilter):
             return f"{self.SESSION_PREFIX}:skip:{id(event)}"
 
         if self._answer_matcher is not None:
-            if not self._answer_matcher(stripped):
+            if not self._answer_matcher(_strip_answer_prefix(stripped)):
                 return f"{self.SESSION_PREFIX}:skip:{id(event)}"
 
         return namespaced
@@ -1203,6 +1210,7 @@ class OnGamesPlugin(Star):  # type: ignore
         intro_text: str,
         *,
         options_count: int = 0,
+        game: str = "",
     ) -> None:
         if self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME:
             if bool(self.config.get("native_buttons_enabled", True)) and can_use_native_keyboard(event):
@@ -1210,7 +1218,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     self.context,
                     event,
                     intro_text,
-                    round_intro_buttons(options_count=options_count),
+                    round_intro_buttons(options_count=options_count, game=game),
                 )
                 if sent:
                     return
@@ -1811,7 +1819,7 @@ class OnGamesPlugin(Star):  # type: ignore
             self.game_sessions[session_id] = round_data
 
             try:
-                await self._send_intro(event, intro)
+                await self._send_intro(event, intro, game=GAME_CARD)
                 await self._send_image_path(event, compressed)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜卡面发送失败: {exc}", exc_info=True)
@@ -1853,7 +1861,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 if is_official and not self._is_at_bot(answer_event):
                     return
 
-                answer_text = _strip_command_prefix(answer_event.message_str)
+                answer_text = _strip_answer_prefix(_strip_command_prefix(answer_event.message_str))
                 if not answer_text:
                     return
 
@@ -2136,7 +2144,7 @@ class OnGamesPlugin(Star):  # type: ignore
             self.game_sessions[session_id] = round_data
 
             try:
-                await self._send_intro(event, intro)
+                await self._send_intro(event, intro, game=GAME_JACKET)
                 await self._send_image_path(event, compressed)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜曲绘发送失败: {exc}", exc_info=True)
@@ -2176,7 +2184,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 if is_official and not self._is_at_bot(answer_event):
                     return
 
-                answer_text = _strip_command_prefix(answer_event.message_str)
+                answer_text = _strip_answer_prefix(_strip_command_prefix(answer_event.message_str))
                 if not answer_text:
                     return
 

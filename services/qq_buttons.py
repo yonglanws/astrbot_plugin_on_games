@@ -511,7 +511,7 @@ def _strip_on_prefix(cmd: str) -> str:
     return s
 
 
-def round_intro_buttons(*, options_count: int = 0) -> ButtonRows:
+def round_intro_buttons(*, options_count: int = 0, game: str = "") -> ButtonRows:
     rows: list[tuple[NativeButton, ...]] = []
     n = max(0, int(options_count))
     if 0 < n <= 20:
@@ -524,7 +524,14 @@ def round_intro_buttons(*, options_count: int = 0) -> ButtonRows:
                     for i in range(start, end + 1)
                 )
             )
-    rows.append((NativeButton("退出本局", "/退出本局", enter=True, style=0, button_id="on_quit_round"),))
+    ctrl: list[NativeButton] = []
+    if n == 0 and game in ("card", "jacket"):
+        input_label = "输入角色" if game == "card" else "输入歌名"
+        ctrl.append(
+            NativeButton(input_label, "/答 ", enter=False, style=1, button_id=f"on_input_{game}")
+        )
+    ctrl.append(NativeButton("退出本局", "/退出本局", enter=True, style=0, button_id="on_quit_round"))
+    rows.append(tuple(ctrl))
     return tuple(rows)
 
 

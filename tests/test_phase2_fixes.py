@@ -1000,6 +1000,13 @@ async def test_native_qq_buttons_strip_on_prefix_and_send_md_first(tmp_path: Pat
     assert intro_p is not None and len(intro_p["content"]["rows"]) == 4
     assert intro_p["content"]["rows"][3]["buttons"][0]["action"]["data"] == "/退出本局"
 
+    card_p = build_keyboard_payload(round_intro_buttons(game="card"))
+    assert card_p is not None and [b["render_data"]["label"] for b in card_p["content"]["rows"][0]["buttons"]] == ["输入角色", "退出本局"]
+    assert card_p["content"]["rows"][0]["buttons"][0]["action"]["data"] == "/答 "
+    assert card_p["content"]["rows"][0]["buttons"][0]["action"]["enter"] is False
+    assert plugin_main._strip_answer_prefix("答 高松灯") == "高松灯"
+    assert plugin_main._strip_answer_prefix("答案是什么") == "答案是什么"
+
     for rows in (
         round_settlement_buttons("song", ["on猜歌", "猜卡面", "on猜曲绘"]),
         menu_or_score_buttons(["on猜歌", "on猜卡面", "on猜曲绘"]),
