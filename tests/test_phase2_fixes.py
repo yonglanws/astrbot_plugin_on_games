@@ -980,6 +980,6 @@ async def test_waiter_send_error_does_not_abort_and_bonus_calls_keep(tmp_path: P
 
         assert any(isinstance(x, tuple) and x[0] == "plain" and "乙答对了" in x[1] for x in outputs), outputs
         assert kept_timeouts == [3]
-        assert any("乙" in t and "秒内仍可补答" in t for t in sent_notices), sent_notices
+        assert not any("答对了" in t or "猜中了" in t for t in sent_notices), sent_notices
     finally:
         await plugin.terminate()

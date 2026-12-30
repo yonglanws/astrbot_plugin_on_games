@@ -1541,11 +1541,6 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜歌延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
-                            if not is_official:
-                                await self._safe_send_plain(
-                                    answer_event,
-                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
-                                )
                         else:
                             round_closed = True
                             should_stop_after_db = True
@@ -1883,11 +1878,6 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜卡面延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
-                            if not is_official:
-                                await self._safe_send_plain(
-                                    answer_event,
-                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
-                                )
                         else:
                             round_closed = True
                             controller.stop()
@@ -2224,11 +2214,6 @@ class OnGamesPlugin(Star):  # type: ignore
                                     logger.debug(f"[OurNotes] 猜曲绘延迟停止失败: {exc}")
 
                             reward_stop_task = self._track_task(asyncio.create_task(stop_after_delay()))
-                            if not is_official:
-                                await self._safe_send_plain(
-                                    answer_event,
-                                    f"🎉 {user_name} 答对了！其他玩家 {reward_valid_time} 秒内仍可补答！",
-                                )
                         else:
                             round_closed = True
                             controller.stop()
