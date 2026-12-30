@@ -106,7 +106,7 @@ class BindingAdapter:
             raise
         return conn
 
-    def _inspect_db(self, db_path: str) -> dict[str, Any]:
+    def _inspect_db(self, db_path: str, *, run_quick_check: bool = False) -> dict[str, Any]:
         """只读检查数据库；任何异常都收敛为 ready=False，不抛出。"""
 
         info: dict[str, Any] = {
@@ -144,11 +144,14 @@ class BindingAdapter:
             if missing:
                 info["message"] = "绑定表缺少字段: " + ", ".join(missing)
                 return info
-            check = conn.execute("PRAGMA quick_check").fetchone()
-            info["quick_check"] = str(check[0]) if check else ""
-            if info["quick_check"] != "ok":
-                info["message"] = f"quick_check 未通过: {info['quick_check']}"
-                return info
+            if run_quick_check:
+                check = conn.execute("PRAGMA quick_check").fetchone()
+                info["quick_check"] = str(check[0]) if check else ""
+                if info["quick_check"] != "ok":
+                    info["message"] = f"quick_check 未通过: {info['quick_check']}"
+                    return info
+            else:
+                info["quick_check"] = "skipped"
             row = conn.execute(
                 f"SELECT COUNT(*) FROM {BINDING_TABLE}"
             ).fetchone()
@@ -277,7 +280,7 @@ class BindingAdapter:
                     "缺少官方账号标识，无法检查绑定状态",
                     details=details,
                 )
-            info = await asyncio.to_thread(self._inspect_db, db_path)
+            info = await asyncio.to_thread(self._inspect_db, db_path, run_quick_check=True)
             if not info.get("ready"):
                 details["db_path"] = str(info.get("db_path") or "")
                 return _result(
@@ -322,7 +325,7 @@ class BindingAdapter:
         openid: str,
         qq: str,
         *,
-        force: bool = True,
+        force: bool = False,
     ) -> dict:
         try:
             openid = str(openid or "").strip()
@@ -458,7 +461,7 @@ class BindingAdapter:
         db_path = ""
         try:
             db_path = self._db_path()
-            info = await asyncio.to_thread(self._inspect_db, db_path)
+            info = await asyncio.to_thread(self._inspect_db, db_path, run_quick_check=True)
         except Exception as exc:  # noqa: BLE001 - health 不允许抛出
             return {
                 "status": "failed",

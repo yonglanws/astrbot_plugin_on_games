@@ -433,7 +433,7 @@ class OnGamesPlugin(Star):  # type: ignore
             if self._stopping:
                 return
             await self.master_data.start()
-            self._rebuild_indexes()
+            await asyncio.to_thread(self._rebuild_indexes)
 
             if (
                 not self._stopping
@@ -478,7 +478,7 @@ class OnGamesPlugin(Star):  # type: ignore
 
     async def _periodic_cleanup(self) -> None:
         while not self._stopping:
-            await asyncio.sleep(3600)
+            await asyncio.sleep(900)
             if self._stopping:
                 break
             try:
@@ -491,14 +491,21 @@ class OnGamesPlugin(Star):  # type: ignore
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[OurNotes] 周期清理失败: {exc}")
 
-    async def init(self) -> None:
+    async def initialize(self) -> None:
         self._stopping = False
+        if hasattr(self.master_data, "_stopping"):
+            self.master_data._stopping = False
+        if hasattr(self.assets, "_stopping"):
+            self.assets._stopping = False
         if self._init_task is None:
             self._init_task = self._track_task(asyncio.create_task(self._initialize()))
         if self._cleanup_task is None:
             self._cleanup_task = self._track_task(
                 asyncio.create_task(self._periodic_cleanup())
             )
+
+    async def init(self) -> None:
+        await self.initialize()
 
     async def terminate(self) -> None:
         logger.info("[OurNotes] 正在关闭插件…")
@@ -660,15 +667,21 @@ class OnGamesPlugin(Star):  # type: ignore
         return _normalize_answer(text) in self._character_alias_map
 
     @staticmethod
-    def _similarity(a: str, b: str) -> float:
+    def _similarity(a: str, b: str, *, min_score: float = 0.0) -> float:
         if not a or not b:
             return 0.0
         if a == b:
             return 1.0
+        la, lb = len(a), len(b)
+        shorter, longer = (la, lb) if la <= lb else (lb, la)
         if a in b or b in a:
-            shorter, longer = sorted((len(a), len(b)))
             return shorter / max(1, longer)
-        return SequenceMatcher(None, a, b).ratio()
+        if min_score > 0.0 and (2.0 * shorter) / max(1, la + lb) < min_score:
+            return 0.0
+        matcher = SequenceMatcher(None, a, b)
+        if min_score > 0.0 and matcher.quick_ratio() < min_score:
+            return 0.0
+        return matcher.ratio()
 
     def _match_song_text(self, text: str) -> tuple[set[int], set[int], float]:
         """返回 (精确命中的歌曲集合, 最佳模糊匹配歌曲集合, 相似度)。"""
@@ -684,7 +697,8 @@ class OnGamesPlugin(Star):  # type: ignore
         for song_id, names in self._song_search_names.items():
             song_best = 0.0
             for name in names:
-                score = self._similarity(key, name)
+                floor = max(best_score, song_best, 0.55)
+                score = self._similarity(key, name, min_score=floor)
                 if score > song_best:
                     song_best = score
             if song_best > best_score + 1e-9:
@@ -701,7 +715,8 @@ class OnGamesPlugin(Star):  # type: ignore
         key = _normalize_answer(text)
         if len(key) < 2:
             return False
-        threshold = 0.62 if len(key) >= 4 else 0.75
+        # 与 _check_song_answer 判定阈值对齐，避免闲聊落入 0.62~0.72 被误记为失败作答
+        threshold = 0.72 if len(key) >= 4 else 0.82
         return bool(best_ids) and score >= threshold
 
     def _check_card_answer(self, card: dict, text: str) -> bool:
@@ -849,7 +864,17 @@ class OnGamesPlugin(Star):  # type: ignore
         if openid:
             candidates.add(self._norm_id(openid))
         candidates.discard("")
-        return any(self._is_super_user(uid) for uid in candidates)
+        if any(self._is_super_user(uid) for uid in candidates):
+            return True
+        # 未配置 super_users 时兼容 AstrBot 原生管理员判定（event.is_admin()）
+        has_configured = any(str(x or "").strip() for x in self.config.get("super_users", []))
+        if not has_configured:
+            fn = getattr(event, "is_admin", None)
+            try:
+                return bool(fn()) if callable(fn) else bool(fn)
+            except Exception:
+                return False
+        return False
 
     def _get_display_name(self, user_id: str, original_name: Optional[str] = None) -> str:
         if self._is_user_blacklisted(user_id):
@@ -893,16 +918,25 @@ class OnGamesPlugin(Star):  # type: ignore
             return DEFAULT_CONNECT_TEMPLATE.format(**format_kwargs)
 
     def _get_official_connect_id(self, event: AstrMessageEvent) -> str:
-        return self._get_official_self_id(event) or "qq_official"
+        return self._get_official_self_id(event)
 
     def _get_official_self_id(self, event: AstrMessageEvent) -> str:
         return str(getattr(event.message_obj, "self_id", "") or "").strip()
 
     async def _send_markdown_text(self, event: AstrMessageEvent, text: str) -> None:
-        result = event.make_result()
-        result.chain = [Comp.Plain(text)]
-        result.use_markdown(True)
-        await event.send(result)
+        try:
+            result = event.make_result()
+            result.chain = [Comp.Plain(text)]
+            result.use_markdown(True)
+            await event.send(result)
+        except Exception as exc:  # noqa: BLE001 - 官机无 markdown 权限时自动降级纯文本
+            logger.warning(f"[OurNotes] 官机 Markdown 发送失败，降级纯文本: {exc}")
+            plain = re.sub(
+                r'<qqbot-cmd-input[^>]*show="([^"]+)"[^>]*/>',
+                lambda m: f"[{m.group(1)}]",
+                text,
+            )
+            await event.send(event.plain_result(plain))
 
     def _build_footer(self, event: AstrMessageEvent, game: Optional[str] = None) -> list[str]:
         """结算消息尾部：官机附当前游戏的排行榜/查分按钮，绑定与解绑放在最下面。
@@ -1552,6 +1586,9 @@ class OnGamesPlugin(Star):  # type: ignore
         card, image = picked
         processed: Optional[Image.Image] = None
         try:
+            # 先缩放至 max_side=900 再做模糊/分块效果，避免 2K 原图大半径模糊拖慢线程池
+            if max(image.size) > 900:
+                await asyncio.to_thread(image.thumbnail, (900, 900))
             effect_name, effect_display, difficulty = self.images.random_card_effect()
             processed = await asyncio.to_thread(
                 self.images.apply_card_effects, image, [effect_name]
@@ -1891,6 +1928,8 @@ class OnGamesPlugin(Star):  # type: ignore
         song, image = picked
         processed: Optional[Image.Image] = None
         try:
+            if max(image.size) > 900:
+                await asyncio.to_thread(image.thumbnail, (900, 900))
             effect_name, effect_display, _ = self.images.random_jacket_effect()
             processed, actual_difficulty = await asyncio.to_thread(
                 self.images.apply_jacket_effect, image, effect_name
@@ -2514,6 +2553,11 @@ class OnGamesPlugin(Star):  # type: ignore
         ),
     )
     async def refresh_master_data(self, event: AstrMessageEvent):
+        if not self._is_group_allowed(event):
+            reject = self._get_whitelist_reject_message()
+            if reject:
+                yield event.plain_result(reject)
+            return
         canonical_id, _ = await self._get_account_identity(event)
         if not self._is_event_super_user(event, canonical_id):
             yield event.plain_result("只有管理员才能使用此命令哦~")

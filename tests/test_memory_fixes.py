@@ -37,7 +37,7 @@ def test_audio_lazy_executor_and_duration_lru(tmp_path: Path):
         svc = AudioService(_DummyAssets(), {}, tmp_path / "out")
         assert svc._executor is None
         ex = svc.executor
-        assert ex._max_workers == 2
+        assert ex._max_workers == 3
 
         # Verify bounded LRU at 2048
         svc._DURATION_CACHE_MAX = 3

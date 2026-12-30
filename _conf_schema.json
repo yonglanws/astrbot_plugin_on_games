@@ -21,7 +21,7 @@
     "description": "资源下载并发数",
     "type": "int",
     "default": 4,
-    "hint": "同时下载卡面/曲绘/音频的连接数。建议 3-6，过高可能被 Cloudflare 限速。"
+    "hint": "同时下载卡面/曲绘/音频的最大并发数（真实信号量限制）。建议 3-6，过高可能被 Cloudflare 限速。"
   },
   "download_retries": {
     "description": "下载失败重试次数",
@@ -64,13 +64,19 @@
     "description": "资源缓存上限（MB）",
     "type": "int",
     "default": 1024,
-    "hint": "卡面/曲绘/音频磁盘缓存上限。超过后按最久未使用顺序清理到 80%。设为 0 不限制。"
+    "hint": "卡面/曲绘/音频磁盘缓存总上限。超过后按最久未使用顺序清理到 80%。设为 0 不限制。"
+  },
+  "audio_cache_max_mb": {
+    "description": "音频缓存上限（MB）",
+    "type": "int",
+    "default": 256,
+    "hint": "Cri/Sound 整曲音频单独缓存上限，避免整曲无限膨胀占满磁盘。设为 0 表示不单独限制。"
   },
   "connect_link_template": {
     "description": "官机指令连接 markdown 模板",
     "type": "string",
     "default": "<qqbot-cmd-input text=\"{encoded_command}\" show=\"{encoded_name}\" />",
-    "hint": "仅 QQ 官方机器人使用。占位符：{name}/{command}/{self_id}/{at_text}/{encoded_name}/{encoded_command}/{encoded_at_text}。清空则退回纯文本。"
+    "hint": "仅 QQ 官方机器人使用。占位符：{name}/{command}/{self_id}/{encoded_name}/{encoded_command}。清空则退回纯文本。"
   },
   "quick_entries": {
     "description": "结算快捷入口列表（仅官机）",
@@ -207,6 +213,12 @@
     "type": "bool",
     "default": false,
     "hint": "开启后跳过冷却和每日次数，并在开局后立即公布答案，适合测试。"
+  },
+  "wrong_answer_feedback": {
+    "description": "答错即时简短提示",
+    "type": "bool",
+    "default": true,
+    "hint": "普通 QQ 群答错或超限时返回简短提示；QQ 官机自动跳过以节省被动回复额度。"
   },
   "card_effects": {
     "description": "猜卡面图片效果",

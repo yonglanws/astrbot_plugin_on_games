@@ -537,20 +537,20 @@ class ImageService:
 
     @staticmethod
     def _square_cover(image: Image.Image, size: int) -> Image.Image:
-        """居中裁成正方形并加圆角，避免非正方形曲绘被拉伸。"""
+        """居中裁成正方形并加圆角，先缩放再转 RGBA 节省瞬态内存。"""
         width, height = image.size
         side = min(width, height)
         left = (width - side) // 2
         top = (height - side) // 2
         cropped = image.crop((left, top, left + side, top + side))
         try:
-            rgba = cropped.convert("RGBA")
+            resized = cropped.resize((size, size), LANCZOS)
         finally:
             cropped.close()
         try:
-            cover = rgba.resize((size, size), LANCZOS)
+            cover = resized.convert("RGBA")
         finally:
-            rgba.close()
+            resized.close()
         mask = Image.new("L", (size, size), 0)
         try:
             ImageDraw.Draw(mask).rounded_rectangle(
@@ -874,7 +874,12 @@ class ImageService:
                     font=self.body_font,
                     fill=font_color,
                 )
-                id_text = f"{user_name} ID: {user_id}"
+                disp_uid = (
+                    f"{user_id[:4]}…{user_id[-4:]}"
+                    if isinstance(user_id, str) and len(user_id) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in user_id)
+                    else user_id
+                )
+                id_text = f"{user_name} ID: {disp_uid}"
                 max_id_width = col_positions[2] - col_positions[1] - 20
                 try:
                     if self.id_font.getbbox(id_text)[2] > max_id_width:
@@ -995,7 +1000,7 @@ class ImageService:
 
             os.makedirs(self.output_dir, exist_ok=True)
             path = self.output_dir / f"{prefix}_{time.time_ns()}.jpg"
-            target.save(path, format="JPEG", quality=quality, optimize=True)
+            target.save(path, format="JPEG", quality=quality)
             return str(path)
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 压缩图片失败: {exc}")

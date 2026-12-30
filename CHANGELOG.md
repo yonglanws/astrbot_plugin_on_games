@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.0
+- 资源缓存优化：非默认 `asset_language`/`asset_base_url` 自动加命名空间隔离（默认 `zh-Hans` 源保持 100% 命中现有缓存）；新增 `audio_cache_max_mb`（默认 256MB）单独限制整曲音频占用并清理残留空目录；周期清理间隔缩至 15 分钟，LRU `mtime` 刷新节流缩至 1 小时；图片缓存命中改直读文件，消除 `read_bytes + BytesIO + copy` 双份内存。
+- HTTP 与音频管线优化：`HttpClient` 接入真实 `asyncio.Semaphore` 限流、Cloudflare 403 单次退避重试与事件循环变化自动重建；`ffmpeg` 改 `Popen + communicate` 超时强杀进程并清理半成品；线程池 `2 -> 3`；时长缓存键带 `mtime_ns`；随机模式分数改为读取 `song_2x_score`/`song_reverse_score`。
+- 图片与性能：猜卡面/猜曲绘先缩放至 `max_side=900` 再施加模糊/分块效果；`_square_cover` 先缩放再转 RGBA；JPEG 移除 `optimize=True`；排行榜对 32-hex 官机 openid 脱敏；`_rebuild_indexes` 启动期移入线程；`_match_song_text` 增加长度/quick_ratio 剪枝；猜曲绘过滤阈值与判定阈值对齐，避免闲聊误烧次数。
+- 权限/绑定/官机加固：`BindingAdapter.bind` 默认 `force=False`（严格遵守每 QQ 2 个官机上限），`PRAGMA quick_check` 仅在 `health()` 执行；`super_users` 为空时回退 `event.is_admin()`；`on刷新题库` 补白名单检查；官机 Markdown 发送失败自动降级纯文本；`_get_official_connect_id` 缺失时返回空串；修正 `_conf_schema.json` 矛盾占位符并新增 `wrong_answer_feedback`；补充 `initialize()` 钩子并修复重启后 `_stopping` 标志复位。
+
 ## v1.0.7
 - 排行榜 Pilmoji 远端表情渲染容错：仅含 emoji 的文本走 Pilmoji，遇 SSL/网络异常自动回退纯 PIL 渲染并触发 120s 熔断冷却，避免 `emojicdn.elk.sh` 故障导致排行榜报错。
 - 重构 `GameSessionFilter`：增加插件独立会话命名空间 `on_games:` 防止跨插件 `USER_SESSIONS` 冲突；识别 AstrBot 4.30 `activated_handlers` 放行其它插件 `/` 指令，并结合各游戏候选判定与官机 `@bot` 校验避免吞掉无关消息。

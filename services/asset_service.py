@@ -14,6 +14,7 @@ Cloudflare 首次回源可能较慢，之后边缘缓存会很快。插件侧再
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import os
 import threading
@@ -79,7 +80,11 @@ class AssetService:
         parts = [p for p in str(key or "").replace("\\", "/").split("/") if p]
         # 防御路径穿越
         safe_parts = [p for p in parts if p not in (".", "..")]
-        return self.cache_dir.joinpath(*safe_parts)
+        base_dir = self.cache_dir
+        if self.language != DEFAULT_ASSET_LANGUAGE or self.base_url != DEFAULT_ASSET_BASE:
+            url_tag = hashlib.sha1(self.base_url.encode("utf-8")).hexdigest()[:8]
+            base_dir = self.cache_dir / f"{self.language}_{url_tag}"
+        return base_dir.joinpath(*safe_parts)
 
     def is_cached(self, key: str) -> bool:
         path = self.cache_path(key)
@@ -110,9 +115,9 @@ class AssetService:
 
     @staticmethod
     def _touch_mtime_throttled(path: Path, st_mtime: float) -> None:
-        """按天节流刷新 mtime，使 cleanup_cache 近似按 LRU 淘汰而非 FIFO。"""
+        """按小时节流刷新 mtime，使 cleanup_cache 更贴近真实 LRU 淘汰。"""
         now = time.time()
-        if now - st_mtime > 86400:
+        if now - st_mtime > 3600:
             try:
                 os.utime(path, (now, now))
             except OSError:
@@ -249,7 +254,40 @@ class AssetService:
         finally:
             self._release_key_lock(key, lock)
 
+    @classmethod
+    def _open_cached_image_sync(cls, path: Path) -> Optional[Image.Image]:
+        """缓存命中时直接从磁盘打开（仅读前 64B 拦截 HTML），避免整文件读入内存再 copy。"""
+        try:
+            stat = path.stat()
+            if stat.st_size <= 0:
+                return None
+            with path.open("rb") as f:
+                head = f.read(64).lstrip().lower()
+            if head.startswith((b"<!doctype", b"<html")):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None
+            with Image.open(path) as image:
+                image.load()
+                copy_img = image.copy()
+            cls._touch_mtime_throttled(path, stat.st_mtime)
+            return copy_img
+        except OSError:
+            return None
+        except Exception:  # noqa: BLE001
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
     async def fetch_image(self, key: str, timeout: int = 30) -> Optional[Image.Image]:
+        path = self.cache_path(key)
+        cached_img = await asyncio.to_thread(self._open_cached_image_sync, path)
+        if cached_img is not None:
+            return cached_img
         data = await self.fetch_bytes(
             key, max_bytes=MAX_IMAGE_BYTES, timeout=timeout
         )
@@ -352,11 +390,27 @@ class AssetService:
                 except (TypeError, ValueError):
                     max_mb = 1024
         if max_mb <= 0:
+            total_only_audio = True
+        else:
+            total_only_audio = False
+
+        raw_audio_max = self.config.get("audio_cache_max_mb", 256)
+        if raw_audio_max is None or raw_audio_max == "":
+            audio_max_mb = 256
+        else:
+            try:
+                audio_max_mb = int(raw_audio_max)
+            except (TypeError, ValueError):
+                audio_max_mb = 256
+
+        if total_only_audio and audio_max_mb <= 0:
             return 0
 
         now = time.time()
         files: list[tuple[float, int, Path]] = []
+        audio_files: list[tuple[float, int, Path]] = []
         total = 0
+        audio_total = 0
         try:
             for path in self.cache_dir.rglob("*"):
                 if not path.is_file():
@@ -373,28 +427,67 @@ class AssetService:
                         except OSError:
                             pass
                     continue
-                files.append((stat.st_mtime, stat.st_size, path))
+                entry = (stat.st_mtime, stat.st_size, path)
+                files.append(entry)
                 total += stat.st_size
+                if "cri/sound" in path.as_posix().lower():
+                    audio_files.append(entry)
+                    audio_total += stat.st_size
         except OSError:
             return 0
 
-        limit = max_mb * 1024 * 1024
-        if total <= limit:
-            return 0
-
-        target = int(limit * 0.8)
-        files.sort(key=lambda item: item[0])
         removed = 0
-        for _, size, path in files:
-            if total <= target:
-                break
-            try:
-                path.unlink()
-                total -= size
-                removed += 1
-            except OSError:
-                continue
+        removed_paths: set[Path] = set()
+        if audio_max_mb > 0 and audio_total > audio_max_mb * 1024 * 1024:
+            a_target = int(audio_max_mb * 1024 * 1024 * 0.8)
+            audio_files.sort(key=lambda item: item[0])
+            for _, size, path in audio_files:
+                if audio_total <= a_target:
+                    break
+                try:
+                    path.unlink()
+                    audio_total -= size
+                    total -= size
+                    removed += 1
+                    removed_paths.add(path)
+                except OSError:
+                    continue
+
+        if not total_only_audio:
+            limit = max_mb * 1024 * 1024
+            if total > limit:
+                target = int(limit * 0.8)
+                files.sort(key=lambda item: item[0])
+                for _, size, path in files:
+                    if path in removed_paths:
+                        continue
+                    if total <= target:
+                        break
+                    try:
+                        path.unlink()
+                        total -= size
+                        removed += 1
+                        removed_paths.add(path)
+                    except OSError:
+                        continue
+
         if removed:
+            # 清理删除后残留的空目录
+            try:
+                dirs = sorted(
+                    (p for p in self.cache_dir.rglob("*") if p.is_dir()),
+                    key=lambda p: len(p.parts),
+                    reverse=True,
+                )
+                for d in dirs:
+                    if d == self.cache_dir:
+                        continue
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
             logger.info(
                 f"[OurNotes] 资源缓存清理完成，删除 {removed} 个文件，"
                 f"当前约 {total / 1024 / 1024:.1f} MB。"
