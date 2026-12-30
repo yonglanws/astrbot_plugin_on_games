@@ -1032,11 +1032,11 @@ class OnGamesPlugin(Star):  # type: ignore
             return False, self._get_whitelist_reject_message()
 
         if not self._data_ready:
-            return False, "题库正在初始化中，请稍后再试…"
+            return False, "题库还在初始化，请稍后再试"
 
         session_id = _normalized_session_id(event)
         if session_id in self.active_sessions:
-            return False, "当前已经有一个游戏在进行中啦~ 等它结束后再来玩吧！"
+            return False, "当前已有对局在进行，请先结束"
 
         debug_mode = bool(self.config.get("debug_mode", False))
         if not debug_mode:
@@ -1045,11 +1045,11 @@ class OnGamesPlugin(Star):  # type: ignore
             if elapsed < cooldown:
                 remaining = cooldown - elapsed
                 display = f"{remaining:.1f}" if remaining < 1 else str(int(remaining))
-                return False, f"让我们休息一下吧！{display}秒后再来玩哦~ 😊"
+                return False, f"冷却中，请 {display} 秒后再试"
 
         user_id, platform = await self._get_account_identity(event)
         if self._is_event_user_blacklisted(event, user_id):
-            return False, "抱歉，你已被禁止使用此功能 😔"
+            return False, "你已被限制使用该功能"
 
         if not debug_mode:
             raw_limit = self.config.get("daily_play_limit", 10)
@@ -1066,8 +1066,7 @@ class OnGamesPlugin(Star):  # type: ignore
             if not can_play:
                 return (
                     False,
-                    f"今天的游戏次数已经用完啦~ 明天再来玩吧！"
-                    f"每天最多可以玩{daily_limit}次哦~ ✨",
+                    f"今日次数已用完（上限 {daily_limit} 次）",
                 )
         return True, None
 
@@ -1252,6 +1251,10 @@ class OnGamesPlugin(Star):  # type: ignore
     ) -> None:
         if path:
             await event.send(event.chain_result([Comp.Image(file=str(path))]))
+
+    @staticmethod
+    def _clean_effect_label(label: str) -> str:
+        return label.replace("(", "·").replace(")", "").replace("（", "·").replace("）", "")
 
     async def _safe_send_plain(
         self, event: AstrMessageEvent, text: str
@@ -1467,8 +1470,9 @@ class OnGamesPlugin(Star):  # type: ignore
             reward_valid_time = max(0, int(self.config.get("reward_valid_time", 5) or 0))
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
 
-            eff_tag = f"（{effect_display}）" if mode_key != "normal" else ""
-            intro = f"🎵 猜歌{eff_tag}｜{timeout_seconds}秒｜限{guesses_per_user}次"
+            eff_clean = self._clean_effect_label(effect_display)
+            eff_tag = f"（{eff_clean}）" if mode_key != "normal" else ""
+            intro = f"猜歌{eff_tag}，{timeout_seconds} 秒，每人 {guesses_per_user} 次"
 
             round_data = Round(
                 game=GAME_SONG,
@@ -1627,8 +1631,9 @@ class OnGamesPlugin(Star):  # type: ignore
 
                 if not is_correct and not is_official and first_correct_time is None:
                     rem = max(0, guesses_per_user - user_guess_counts[key])
+                    rem_tip = f"还剩 {rem} 次" if rem > 0 else "次数用完了"
                     await self._safe_send_plain(
-                        answer_event, f"❌ 不对（剩 {rem} 次）"
+                        answer_event, f"没猜对，{rem_tip}"
                     )
 
                 if should_stop_after_db:
@@ -1674,15 +1679,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = f"🎉 {names}答对了！(+{score}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（+{score} 分）\n答案是 {correct_name}"
                 else:
-                    result_text = f"🎉 {names} 答对了！(每人+{score}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（每人 +{score} 分）\n答案是 {correct_name}"
             elif quit_ended_round:
-                result_text = f"⏹️ 已结束｜答案：{correct_name}"
+                result_text = f"本局已结束，答案是 {correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对｜答案：{correct_name}"
+                result_text = f"没人答对，答案是 {correct_name}"
             else:
-                result_text = f"⏰ 时间到｜答案：{correct_name}"
+                result_text = f"时间到了，答案是 {correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_SONG, result_text)
@@ -1778,29 +1783,20 @@ class OnGamesPlugin(Star):  # type: ignore
             max_guess_attempts = int(self.config.get("max_guess_attempts", 10) or 0)
             reward_valid_time = max(0, int(self.config.get("reward_valid_time", 5) or 0))
 
-            rarity_stars = {
-                "R": "⭐",
-                "SR": "⭐⭐",
-                "SSR": "⭐⭐⭐",
-                "BD": "⭐⭐⭐⭐",
-                "EX": "⭐⭐⭐⭐⭐",
-            }.get(card.get("rarity_label", ""), card.get("rarity_label", ""))
+            rarity_label = str(card.get("rarity_label") or "").strip()
 
             hints = []
+            if random.choice([True, False]) and rarity_label:
+                hints.append(rarity_label)
             if random.choice([True, False]):
-                hints.append(f"星级提示: {rarity_stars}")
-            if random.choice([True, False]):
-                kind = "成员卡" if card.get("kind") == "member" else "支援卡"
-                hints.append(f"卡牌类型: {kind}")
-            if len(card.get("character_ids") or []) > 1:
-                hints.append(
-                    f"这张卡上有 {len(card['character_ids'])} 位角色，答出任意一位即可"
-                )
+                hints.append("成员卡" if card.get("kind") == "member" else "支援卡")
 
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
-            intro = f"🃏 猜卡面（{effect_display}·{difficulty}分）｜{timeout_seconds}秒"
-            if hints:
-                intro += "\n" + "｜".join(hints)
+            eff_clean = self._clean_effect_label(effect_display)
+            hint_tail = "，" + " / ".join(hints) if hints else ""
+            intro = f"猜卡面（{eff_clean}，{difficulty} 分），{timeout_seconds} 秒{hint_tail}"
+            if len(card.get("character_ids") or []) > 1:
+                intro += f"\n这张卡有 {len(card['character_ids'])} 位角色，答出任意一位即可"
 
             round_data = Round(
                 game=GAME_CARD,
@@ -1928,7 +1924,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
                         await self._safe_send_plain(
-                            answer_event, f"❌ 不是「{answer_text}」"
+                            answer_event, f"不是「{answer_text}」"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
@@ -2016,15 +2012,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = f"🎉 {names}答对了！(+{difficulty}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（+{difficulty} 分）\n答案是 {correct_name}"
                 else:
-                    result_text = f"🎉 {names} 答对了！(每人+{difficulty}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（每人 +{difficulty} 分）\n答案是 {correct_name}"
             elif quit_ended_round:
-                result_text = f"⏹️ 已结束｜答案：{correct_name}"
+                result_text = f"本局已结束，答案是 {correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对｜答案：{correct_name}"
+                result_text = f"没人答对，答案是 {correct_name}"
             else:
-                result_text = f"⏰ 时间到｜答案：{correct_name}"
+                result_text = f"时间到了，答案是 {correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_CARD, result_text)
@@ -2120,7 +2116,8 @@ class OnGamesPlugin(Star):  # type: ignore
             reward_valid_time = max(0, int(self.config.get("reward_valid_time", 5) or 0))
 
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
-            intro = f"🖼️ 猜曲绘（{effect_display}·{actual_difficulty}分）｜{timeout_seconds}秒"
+            eff_clean = self._clean_effect_label(effect_display)
+            intro = f"猜曲绘（{eff_clean}，{actual_difficulty} 分），{timeout_seconds} 秒"
 
             round_data = Round(
                 game=GAME_JACKET,
@@ -2245,7 +2242,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
                         await self._safe_send_plain(
-                            answer_event, f"❌ 不是《{answer_text}》"
+                            answer_event, f"不是《{answer_text}》"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
@@ -2325,15 +2322,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = f"🎉 {names}答对了！(+{actual_difficulty}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（+{actual_difficulty} 分）\n答案是 {correct_name}"
                 else:
-                    result_text = f"🎉 {names} 答对了！(每人+{actual_difficulty}分)\n答案：{correct_name}"
+                    result_text = f"{names}答对了（每人 +{actual_difficulty} 分）\n答案是 {correct_name}"
             elif quit_ended_round:
-                result_text = f"⏹️ 已结束｜答案：{correct_name}"
+                result_text = f"本局已结束，答案是 {correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对｜答案：{correct_name}"
+                result_text = f"没人答对，答案是 {correct_name}"
             else:
-                result_text = f"⏰ 时间到｜答案：{correct_name}"
+                result_text = f"时间到了，答案是 {correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_JACKET, result_text)
@@ -2373,7 +2370,7 @@ class OnGamesPlugin(Star):  # type: ignore
         ) or "无"
 
         help_text = (
-            "🎵 OurNotes 娱乐指南 🎵\n\n"
+            "OurNotes 娱乐指南\n\n"
             "【猜歌】\n"
             "on猜歌 / 猜歌 - 普通难度\n"
             "on猜歌 1 / 2倍速猜歌 - 2 倍速\n"
@@ -2454,7 +2451,7 @@ class OnGamesPlugin(Star):  # type: ignore
             DEFAULT_PLATFORM_NAME: "QQ个人号",
         }.get(raw_platform, raw_platform)
 
-        identity_lines = [f"🌐 平台: {platform_display}"]
+        identity_lines = [f"平台：{platform_display}"]
         if (
             raw_platform == OFFICIAL_PLATFORM_NAME
             and platform == DEFAULT_PLATFORM_NAME
@@ -2465,7 +2462,7 @@ class OnGamesPlugin(Star):  # type: ignore
         if not stats:
             yield event.plain_result(
                 "\n".join(identity_lines)
-                + f"\n\n{user_name}，你还没有参与过 OurNotes 游戏哦！快来一起玩呀~ 🎮"
+                + f"\n\n{user_name}，还没有玩过 OurNotes，开一局试试吧"
             )
             return
 
@@ -2483,12 +2480,10 @@ class OnGamesPlugin(Star):  # type: ignore
             game_label = GAME_LABELS.get(game, game)
             lines = [
                 "\n".join(identity_lines),
-                f"{GAME_EMOJI.get(game, '')} {display_name} 的{game_label}数据",
-                f"🏆 总分: {score} 分",
-                f"🎯 正确率: {accuracy:.1f}%",
-                f"🎮 作答次数: {attempts} 次",
-                f"✅ 答对次数: {correct} 次",
-                f"🏅 当前排名: {f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
+                f"{display_name} 的{game_label}数据",
+                f"总分：{score} 分",
+                f"正确率：{accuracy:.1f}%（{correct}/{attempts}）",
+                f"排名：{f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
             ]
         else:
             score = sum(int(v[0] or 0) for v in stats.values())
@@ -2504,20 +2499,17 @@ class OnGamesPlugin(Star):  # type: ignore
             accuracy = (correct * 100 / attempts) if attempts > 0 else 0
             lines = [
                 "\n".join(identity_lines),
-                f"📊 {display_name} 的 OurNotes 报告",
-                f"🏆 总分: {score} 分",
-                f"🎯 总正确率: {accuracy:.1f}%",
-                f"🎮 总作答次数: {attempts} 次",
-                f"✅ 总答对次数: {correct} 次",
-                f"🏅 当前排名: {f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
+                f"{display_name} 的 OurNotes 战绩",
+                f"总分：{score} 分",
+                f"总正确率：{accuracy:.1f}%（{correct}/{attempts}）",
+                f"排名：{f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
                 "",
             ]
             for g in GAMES:
                 g_score, g_attempts, g_correct = stats.get(g, (0, 0, 0))
                 g_acc = (g_correct * 100 / g_attempts) if g_attempts > 0 else 0
                 lines.append(
-                    f"{GAME_EMOJI[g]} {GAME_LABELS[g]}: {g_score} 分 / "
-                    f"正确率 {g_acc:.1f}% ({g_correct}/{g_attempts})"
+                    f"{GAME_LABELS[g]}：{g_score} 分，{g_correct}/{g_attempts}（{g_acc:.1f}%）"
                 )
 
         # 今日剩余
@@ -2589,8 +2581,8 @@ class OnGamesPlugin(Star):  # type: ignore
         if not game:
             # 三个游戏的排行榜相互独立，必须指定游戏。
             tip = (
-                "猜歌、猜卡面、猜曲绘的排行榜是分开的：\n"
-                "发送「猜歌排行榜」「猜卡面排行榜」或「猜曲绘排行榜」。"
+                "猜歌、猜卡面、猜曲绘的排行榜是分开的，"
+                "请发送「猜歌排行榜」「猜卡面排行榜」或「猜曲绘排行榜」。"
             )
             if (
                 self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
@@ -2612,7 +2604,7 @@ class OnGamesPlugin(Star):  # type: ignore
         rows = await asyncio.to_thread(self.db.get_ranking, count, game)
         if not rows:
             yield event.plain_result(
-                f"{GAME_LABELS[game]}排行榜还没有人参与过呢~ 快来成为第一个玩家吧！✨"
+                f"{GAME_LABELS[game]}排行榜还没有记录"
             )
             return
 
@@ -2642,7 +2634,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self.qq_buttons.send_text(
                     self.context,
                     event,
-                    f"🏆 {GAME_LABELS[game]}排行",
+                    f"{GAME_LABELS[game]}排行",
                     menu_or_score_buttons(self._get_quick_entries(), game=game),
                 )
             else:
@@ -2688,7 +2680,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 platform,
             )
             yield event.plain_result(
-                f"好的！你的自定义名称已设置为：{custom_name} ✨"
+                f"昵称已设置为：{custom_name}"
             )
         else:
             cleared = await asyncio.to_thread(
@@ -2744,23 +2736,23 @@ class OnGamesPlugin(Star):  # type: ignore
             yield event.plain_result("仅管理员可用")
             return
 
-        yield event.plain_result("正在检查 master 题库更新，请稍候…")
+        yield event.plain_result("正在检查题库更新，请稍候…")
         try:
             updated = await self.master_data.refresh_if_stale(force=True)
             if updated:
                 yield event.plain_result(
-                    f"题库更新完成！\n"
-                    f"歌曲: {len(self.songs)}\n"
-                    f"卡牌: {len(self.cards)}\n"
-                    f"角色: {len(self.characters)}"
+                    "题库更新完成\n"
+                    f"歌曲：{len(self.songs)}\n"
+                    f"卡牌：{len(self.cards)}\n"
+                    f"角色：{len(self.characters)}"
                 )
             else:
                 yield event.plain_result(
-                    "题库刷新失败，继续使用本地缓存（详情请查看后台日志）。"
+                    "题库刷新失败，继续使用本地缓存（详情见日志）"
                 )
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[OurNotes] 手动刷新题库失败: {exc}", exc_info=True)
-            yield event.plain_result(f"刷新失败: {exc}")
+            yield event.plain_result(f"刷新失败：{exc}")
 
     @filter.command(
         "on题库状态",
@@ -2778,10 +2770,10 @@ class OnGamesPlugin(Star):  # type: ignore
         member_cards = sum(1 for c in self.cards if c.get("kind") == "member")
         support_cards = sum(1 for c in self.cards if c.get("kind") == "support")
         yield event.plain_result(
-            "📚 OurNotes 题库状态\n"
-            f"歌曲: {len(self.songs)}\n"
-            f"卡牌: {len(self.cards)}（成员卡 {member_cards} / 支援卡 {support_cards}）\n"
-            f"角色: {len(self.characters)}\n"
-            "数据源: moenotes-masterdata / hk-tw-mo\n"
-            f"资源源: {self.assets.base_url}/{self.assets.language}"
+            "OurNotes 题库状态\n"
+            f"歌曲：{len(self.songs)}\n"
+            f"卡牌：{len(self.cards)}（成员卡 {member_cards}，支援卡 {support_cards}）\n"
+            f"角色：{len(self.characters)}\n"
+            "数据源：moenotes-masterdata / hk-tw-mo\n"
+            f"资源源：{self.assets.base_url}/{self.assets.language}"
         )
