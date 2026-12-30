@@ -1459,11 +1459,8 @@ class OnGamesPlugin(Star):  # type: ignore
             reward_valid_time = max(0, int(self.config.get("reward_valid_time", 5) or 0))
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
 
-            answer_hint = "@bot发送编号" if is_official else "发送编号"
-            intro = f"嗯...\n这首歌是什么呢？请在{timeout_seconds}秒内{answer_hint}回答哦～\n"
-            if mode_key != "normal":
-                intro += f"本轮效果：{effect_display}\n"
-            intro += f"每个玩家有{guesses_per_user}次作答机会"
+            eff_tag = f"（{effect_display}）" if mode_key != "normal" else ""
+            intro = f"🎵 猜歌{eff_tag}｜{timeout_seconds}秒｜限{guesses_per_user}次"
 
             round_data = Round(
                 game=GAME_SONG,
@@ -1623,7 +1620,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 if not is_correct and not is_official and first_correct_time is None:
                     rem = max(0, guesses_per_user - user_guess_counts[key])
                     await self._safe_send_plain(
-                        answer_event, f"❌ 不对哦（剩余 {rem} 次机会）"
+                        answer_event, f"❌ 不对（剩 {rem} 次）"
                     )
 
                 if should_stop_after_db:
@@ -1798,17 +1795,9 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
 
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
-            answer_hint = (
-                "@bot发送角色名称进行回答"
-                if is_official
-                else "发送角色名称进行回答哦（无需@机器人）"
-            )
-            intro = (
-                f"请在{timeout_seconds}秒内{answer_hint}\n"
-                f"本轮图片效果: {effect_display}\n"
-                f"猜对得分: {difficulty}分\n"
-                + ("\n".join(hints) + "\n" if hints else "")
-            )
+            intro = f"🃏 猜卡面（{effect_display}·{difficulty}分）｜{timeout_seconds}秒"
+            if hints:
+                intro += "\n" + "｜".join(hints)
 
             round_data = Round(
                 game=GAME_CARD,
@@ -1936,7 +1925,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
                         await self._safe_send_plain(
-                            answer_event, f"❌ 不是「{answer_text}」哦。"
+                            answer_event, f"❌ 不是「{answer_text}」"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
@@ -2134,16 +2123,7 @@ class OnGamesPlugin(Star):  # type: ignore
             reward_valid_time = max(0, int(self.config.get("reward_valid_time", 5) or 0))
 
             is_official = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
-            if is_official:
-                intro = (
-                    f"请在{timeout_seconds}秒内@bot进行回答：\n"
-                    f"效果: {effect_display}\n得分: {actual_difficulty}分\n"
-                )
-            else:
-                intro = (
-                    f"请在{timeout_seconds}秒内发送歌曲名回答哦：\n"
-                    f"效果: {effect_display}\n得分: {actual_difficulty}分\n"
-                )
+            intro = f"🖼️ 猜曲绘（{effect_display}·{actual_difficulty}分）｜{timeout_seconds}秒"
 
             round_data = Round(
                 game=GAME_JACKET,
@@ -2268,7 +2248,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     any_genuine_attempt = True
                     if not is_official and first_correct_time is None:
                         await self._safe_send_plain(
-                            answer_event, f"❌ 不是《{answer_text}》哦。"
+                            answer_event, f"❌ 不是《{answer_text}》"
                         )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
