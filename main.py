@@ -90,6 +90,11 @@ except ImportError:  # 以脚本方式加载（单测）时
     from services.master_data_service import MIN_CARD_RARITY  # type: ignore
 
 try:
+    from .services.html_renderer import HtmlRenderer
+except ImportError:
+    from services.html_renderer import HtmlRenderer  # type: ignore
+
+try:
     from .binding_adapter import BindingAdapter
 except ImportError:  # 以脚本方式加载（单测）时
     from binding_adapter import BindingAdapter  # type: ignore
@@ -352,6 +357,7 @@ class OnGamesPlugin(Star):  # type: ignore
             config,
             self._get_display_name,
         )
+        self.html_renderer = HtmlRenderer(Path(__file__).parent / "templates")
 
         # --- 题库索引 ---
         self.songs: list[dict] = []
@@ -1270,6 +1276,28 @@ class OnGamesPlugin(Star):  # type: ignore
         async for result in self._guess_song_impl(event, "random"):
             yield result
 
+    async def _try_t2i(
+        self,
+        template_name: str,
+        data: dict,
+        *,
+        umo: Optional[str] = None,
+    ) -> Optional[str]:
+        if not bool(self.config.get("t2i_render_enabled", True)):
+            return None
+        render_fn = getattr(self, "html_render", None)
+        if not callable(render_fn):
+            return None
+        timeout = float(self.config.get("t2i_timeout_seconds", 25.0) or 25.0)
+        return await self.html_renderer.render_image(
+            render_fn,
+            template_name,
+            data,
+            viewport_width=860,
+            umo=umo,
+            timeout=timeout,
+        )
+
     async def _prepare_song_round(self, mode_key: str):
         picked = await self._pick_song_and_clip(mode_key)
         if not picked:
@@ -1290,11 +1318,23 @@ class OnGamesPlugin(Star):  # type: ignore
                     *(self._load_jacket_image_bounded(opt) for opt in options)
                 )
             )
-            options_image_path = await asyncio.to_thread(
-                self.images.create_options_image,
+            opt_data = await asyncio.to_thread(
+                self.html_renderer.build_options_data,
                 options,
                 jacket_images,
+                mode_label=effect_display if effect_display != "普通" else "",
             )
+            options_image_path = await self._try_t2i(
+                "options_card.html",
+                opt_data,
+                umo=self._pick_session_var.get() or None,
+            )
+            if not options_image_path:
+                options_image_path = await asyncio.to_thread(
+                    self.images.create_options_image,
+                    options,
+                    jacket_images,
+                )
         finally:
             for image in jacket_images:
                 if image is not None:
@@ -2507,9 +2547,21 @@ class OnGamesPlugin(Star):  # type: ignore
             return
 
         title = f"OurNotes {GAME_LABELS[game]}排行榜"
-        path = await asyncio.to_thread(
-            self.images.create_ranking_image, rows, title
+        rk_data = self.html_renderer.build_ranking_data(
+            rows,
+            title,
+            GAME_LABELS[game],
+            display_name_resolver=self._get_display_name,
         )
+        path = await self._try_t2i(
+            "ranking_card.html",
+            rk_data,
+            umo=_normalized_session_id(event),
+        )
+        if not path:
+            path = await asyncio.to_thread(
+                self.images.create_ranking_image, rows, title
+            )
         if path:
             yield event.image_result(path)
         else:

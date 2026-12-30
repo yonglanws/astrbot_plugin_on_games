@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=860">
+  <title>{{ title }}</title>
+  <style>
+    :root {
+      --accent: {{ theme.accent }};
+      --accent-dark: {{ theme.accent_dark }};
+      --accent-soft: {{ theme.accent_soft }};
+      --accent-ink: {{ theme.accent_ink }};
+      --paper: {{ theme.paper }};
+      --paper-alt: {{ theme.paper_alt }};
+      --canvas: {{ theme.canvas }};
+      --ink: {{ theme.ink }};
+      --muted: {{ theme.muted }};
+      --subtle: {{ theme.subtle }};
+      --line: {{ theme.line }};
+      --tone-bg: {{ theme.tone_bg }};
+      --tone-fg: {{ theme.tone_fg }};
+    }
+    {% include "_base.css.html" %}
+  </style>
+</head>
+<body>
+  <article class="card">
+    <div class="top-stripe"></div>
+
+    <header class="head">
+      <div class="mast">
+        <div class="mast-left">
+          <span class="ip-mark">{{ theme.name }}</span>
+          <span class="groups-text">{{ scope_label }}</span>
+        </div>
+        <div class="mast-right">
+          <span class="case-code">{% if rows %}TOP {{ rows|length }}{% else %}EMPTY{% endif %}</span>
+          <span class="tone-tag">战绩榜</span>
+        </div>
+      </div>
+
+      <div class="title-wrap">
+        <h1 class="title">{{ title }}</h1>
+        <div class="meta-line">
+          <span>按总分 · 正确率 · 作答次数排序</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="seam"></div>
+
+    <section class="lb-sec">
+      {% if rows %}
+      <div class="lb-head-row">
+        <span>名次</span>
+        <span>玩家</span>
+        <span class="lb-head-num">积分</span>
+        <span class="lb-head-num">作答</span>
+        <span class="lb-head-num">猜中</span>
+        <span class="lb-head-num">正确率</span>
+      </div>
+      {% for row in rows %}
+      <div class="lb-row{% if row.rank == 1 %} top1{% endif %}">
+        <span><span class="lb-rank{% if row.rank <= 3 %} r{{ row.rank }}{% endif %}">{{ row.rank }}</span></span>
+        <div class="lb-player">
+          <div class="lb-name">{{ row.display_name }}</div>
+          {% if row.sub_id %}
+          <div class="lb-sub">{{ row.sub_id }}</div>
+          {% endif %}
+        </div>
+        <span class="lb-num primary">{{ row.score }}</span>
+        <span class="lb-num">{{ row.attempts }}</span>
+        <span class="lb-num">{{ row.correct }}</span>
+        <span class="lb-num acc">{{ row.accuracy }}</span>
+      </div>
+      {% endfor %}
+      {% else %}
+      <div class="lb-empty">暂无上榜记录，快来玩一局吧！</div>
+      {% endif %}
+    </section>
+
+    <footer class="cmd-bar">
+      <div class="cmd-items">
+        <span><code>on分数</code> 我的战绩</span>
+        <span><code>on自定义名称</code> 改昵称</span>
+      </div>
+      <span class="colophon">{{ colophon }} · 更新于 {{ updated_at }}</span>
+    </footer>
+  </article>
+</body>
+</html>

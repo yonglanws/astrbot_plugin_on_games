@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=860">
+  <title>{{ title }}</title>
+  <style>
+    :root {
+      --accent: {{ theme.accent }};
+      --accent-dark: {{ theme.accent_dark }};
+      --accent-soft: {{ theme.accent_soft }};
+      --accent-ink: {{ theme.accent_ink }};
+      --paper: {{ theme.paper }};
+      --paper-alt: {{ theme.paper_alt }};
+      --canvas: {{ theme.canvas }};
+      --ink: {{ theme.ink }};
+      --muted: {{ theme.muted }};
+      --subtle: {{ theme.subtle }};
+      --line: {{ theme.line }};
+      --tone-bg: {{ theme.tone_bg }};
+      --tone-fg: {{ theme.tone_fg }};
+    }
+    {% include "_base.css.html" %}
+  </style>
+</head>
+<body>
+  <article class="card">
+    <div class="top-stripe"></div>
+
+    <header class="head">
+      <div class="mast">
+        <div class="mast-left">
+          <span class="ip-mark">{{ theme.name }}</span>
+          <span class="groups-text">{{ subtitle }}</span>
+        </div>
+        <div class="mast-right">
+          <span class="case-code">1-{{ options|length }}</span>
+          <span class="tone-tag">猜歌</span>
+        </div>
+      </div>
+
+      <div class="title-wrap">
+        <h1 class="title">{{ title }}</h1>
+        <div class="meta-line">
+          <span>请发送编号 1-{{ options|length }} 作答</span>
+          {% if mode_label %}
+          <span class="sep">/</span>
+          <span>{{ mode_label }}</span>
+          {% endif %}
+        </div>
+      </div>
+    </header>
+
+    <div class="seam"></div>
+
+    <section class="opt-sec">
+      <div class="opt-grid">
+        {% for opt in options %}
+        <div class="opt-item">
+          <span class="opt-idx">{{ loop.index }}</span>
+          <div class="opt-text">
+            <div class="opt-title">{{ opt.title }}</div>
+            {% if opt.band_name %}
+            <div class="opt-sub">{{ opt.band_name }}</div>
+            {% endif %}
+          </div>
+          {% if opt.cover_uri %}
+          <img class="opt-cover" src="{{ opt.cover_uri }}" alt="">
+          {% else %}
+          <div class="opt-cover-ph">?</div>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <footer class="cmd-bar">
+      <div class="cmd-items">
+        <span><code>1-{{ options|length }}</code> 编号作答</span>
+        <span><code>退出本局</code> 结束</span>
+      </div>
+      <span class="colophon">OurNotes 娱乐 · 猜歌</span>
+    </footer>
+  </article>
+</body>
+</html>
