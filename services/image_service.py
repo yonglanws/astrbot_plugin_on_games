@@ -492,7 +492,10 @@ class ImageService:
         result = img.copy()
         for name in names:
             if name in self.card_effects:
-                result = self._apply_card_effect(result, name)
+                nxt = self._apply_card_effect(result, name)
+                if nxt is not result:
+                    result.close()
+                    result = nxt
         return result
 
     def apply_jacket_effect(self, img: Image.Image, name: str) -> tuple[Image.Image, int]:
@@ -564,6 +567,40 @@ class ImageService:
             cover.close()
             mask.close()
 
+    def _wrap_to_width(
+        self, draw: ImageDraw.ImageDraw, text: str, font, max_width: int, max_lines: int = 2
+    ) -> list[str]:
+        if not text:
+            return []
+        lines: list[str] = []
+        remaining = str(text)
+        while remaining and len(lines) < max_lines:
+            if self._text_width(draw, remaining, font) <= max_width:
+                lines.append(remaining)
+                remaining = ""
+                break
+            if len(lines) == max_lines - 1:
+                lines.append(self._truncate_to_width(draw, remaining, font, max_width))
+                remaining = ""
+                break
+            cut = 0
+            for idx in range(1, len(remaining) + 1):
+                if self._text_width(draw, remaining[:idx], font) <= max_width:
+                    cut = idx
+                else:
+                    break
+            if cut <= 0:
+                cut = 1
+            # 优先在空格处换行（针对英文长歌名）
+            space_idx = remaining.rfind(" ", 0, cut + 1)
+            if space_idx >= max(1, cut // 2):
+                lines.append(remaining[:space_idx].rstrip())
+                remaining = remaining[space_idx:].lstrip()
+            else:
+                lines.append(remaining[:cut])
+                remaining = remaining[cut:]
+        return lines
+
     def create_options_image(
         self,
         options: list[dict],
@@ -582,16 +619,16 @@ class ImageService:
             img_w = columns * card_w + (columns + 1) * gap
             img_h = header_h + rows * card_h + (rows + 1) * gap
 
-            img = Image.new("RGB", (img_w, img_h), (248, 249, 250))
+            img = Image.new("RGB", (img_w, img_h), (245, 247, 252))
             draw = ImageDraw.Draw(img)
 
             header = f"请发送正确答案 (1-{len(options)})"
             header_w = self._text_width(draw, header, self.option_header_font)
             draw.text(
-                ((img_w - header_w) // 2, 20),
+                ((img_w - header_w) // 2, 22),
                 header,
                 font=self.option_header_font,
-                fill=(102, 126, 234),
+                fill=(79, 108, 224),
             )
 
             for i, option in enumerate(options[: columns * rows]):
@@ -603,7 +640,7 @@ class ImageService:
                     [x, y, x + card_w, y + card_h],
                     radius=15,
                     fill=(255, 255, 255),
-                    outline=(222, 226, 230),
+                    outline=(222, 226, 236),
                     width=1,
                 )
 
@@ -638,38 +675,46 @@ class ImageService:
                         anchor="mm",
                     )
 
-                text_x = x + padding
-                max_text_w = card_w - cover_size - padding * 3
-                draw.text(
-                    (text_x, y + padding),
-                    f"{i + 1}.",
-                    font=self.card_title_font,
-                    fill=(102, 126, 234),
-                )
+                num_x = x + padding
+                title_x = num_x + 48
+                # 严格扣除编号列宽度与封面间距，防止长标题撞到右侧封面
+                max_text_w = max(80, cover_x - title_x - 14)
 
-                title = self._truncate_to_width(
+                title_lines = self._wrap_to_width(
                     draw,
                     str(option.get("title") or ""),
                     self.card_title_font,
                     max_text_w,
+                    max_lines=2,
                 )
-                draw.text(
-                    (text_x + 35, y + padding),
-                    title,
-                    font=self.card_title_font,
-                    fill=(33, 37, 41),
-                )
-
                 subtitle = self._truncate_to_width(
                     draw,
                     str(option.get("band_name") or ""),
                     self.card_subtitle_font,
                     max_text_w,
                 )
-                if subtitle:
-                    # 小字与黑色标题左对齐（即与标题同一 x 坐标，而非编号）。
+                title_lh = 32
+                block_h = len(title_lines) * title_lh + (26 if subtitle else 0)
+                text_y = y + max(padding, (card_h - block_h) // 2)
+
+                draw.text(
+                    (num_x, text_y),
+                    f"{i + 1}.",
+                    font=self.card_title_font,
+                    fill=(79, 108, 224),
+                )
+                for li, line in enumerate(title_lines):
                     draw.text(
-                        (text_x + 35, y + padding + 35),
+                        (title_x, text_y + li * title_lh),
+                        line,
+                        font=self.card_title_font,
+                        fill=(33, 37, 41),
+                    )
+                if subtitle:
+                    # 乐队名副标题与黑色标题左对齐（同一 x 坐标）。
+                    sub_y = text_y + len(title_lines) * title_lh + 4
+                    draw.text(
+                        (title_x, sub_y),
                         subtitle,
                         font=self.card_subtitle_font,
                         fill=(108, 117, 125),
@@ -703,11 +748,12 @@ class ImageService:
         try:
             width = 850
             base_height = 250
-            item_height = 70
-            height = base_height + len(rows) * item_height
+            item_height = 72
+            display_count = max(1, len(rows))
+            height = base_height + display_count * item_height
 
-            bg_start = (230, 240, 255)
-            bg_end = (200, 210, 240)
+            bg_start = (232, 240, 255)
+            bg_end = (206, 218, 244)
             base_bg = Image.new("RGB", (width, height), bg_start)
             try:
                 draw_bg = ImageDraw.Draw(base_bg)
@@ -722,7 +768,7 @@ class ImageService:
             finally:
                 base_bg.close()
 
-            white_overlay = Image.new("RGBA", rgba_bg.size, (255, 255, 255, 100))
+            white_overlay = Image.new("RGBA", rgba_bg.size, (255, 255, 255, 110))
             try:
                 img = Image.alpha_composite(rgba_bg, white_overlay)
             finally:
@@ -731,13 +777,13 @@ class ImageService:
 
             draw = ImageDraw.Draw(img)
 
-            font_color = (30, 30, 50)
-            shadow_color = (180, 180, 190, 128)
-            header_color = (80, 90, 120)
-            score_color = (235, 120, 20)
-            accuracy_color = (0, 128, 128)
+            font_color = (30, 34, 52)
+            shadow_color = (180, 186, 200, 120)
+            header_color = (82, 92, 122)
+            score_color = (230, 112, 18)
+            accuracy_color = (0, 130, 126)
 
-            center_x, title_y = int(width / 2), 80
+            center_x, title_y = int(width / 2), 76
             self._draw_text_safe(
                 draw,
                 pilmoji_holder,
@@ -762,10 +808,10 @@ class ImageService:
             )
 
             headers = ["排名", "玩家", "总分", "正确率", "总次数"]
-            col_positions_header = [40, 150, 500, 610, 720]
+            col_positions = [40, 150, 500, 610, 720]
             title_height = self._text_size(draw, title_text, self.title_font)[1]
-            current_y = title_y + int(title_height / 2) + 45
-            for header, col_x in zip(headers, col_positions_header, strict=True):
+            current_y = title_y + int(title_height / 2) + 42
+            for header, col_x in zip(headers, col_positions, strict=True):
                 self._draw_text_safe(
                     draw,
                     pilmoji_holder,
@@ -776,175 +822,161 @@ class ImageService:
                     fill=header_color,
                 )
 
-            current_y += 55
+            current_y += 50
             rank_icons = ["🥇", "🥈", "🥉"]
+            medal_tints = [
+                (255, 244, 214, 155),
+                (238, 243, 250, 155),
+                (250, 236, 224, 155),
+            ]
 
-            for i, row in enumerate(rows):
-                user_id = str(row[0])
-                user_name = row[1] or ""
-                custom_name = row[2] if len(row) > 2 else None
-                score = str(row[3] if len(row) > 3 else 0)
-                attempts_raw = row[4] if len(row) > 4 else 0
-                correct_raw = row[5] if len(row) > 5 else 0
-                is_unbound_official = bool(row[6]) if len(row) > 6 else False
-
-                attempts = int(attempts_raw or 0)
-                correct = int(correct_raw or 0)
-                preferred = custom_name if custom_name else user_name
-                if self.display_name_resolver:
-                    display_name = self.display_name_resolver(user_id, preferred)
-                else:
-                    display_name = preferred or "未知用户"
-                accuracy = (
-                    f"{(correct * 100 / attempts if attempts > 0 else 0):.1f}%"
+            if not rows:
+                draw.rounded_rectangle(
+                    [30, current_y + 4, width - 30, current_y + 66],
+                    radius=12,
+                    fill=(255, 255, 255, 165),
+                    outline=(205, 214, 232, 180),
+                    width=1,
                 )
-
-                rank = i + 1
-                col_positions = [40, 150, 500, 610, 720]
-                rank_num_align_x = 130
                 self._draw_text_safe(
                     draw,
                     pilmoji_holder,
                     img,
-                    (rank_num_align_x, current_y),
-                    str(rank),
+                    (center_x, current_y + 35),
+                    "暂无上榜记录，快来玩一局吧！",
                     font=self.body_font,
-                    fill=font_color,
-                    anchor="ra",
-                )
-                if i < 3:
-                    self._draw_text_safe(
-                        draw,
-                        pilmoji_holder,
-                        img,
-                        (col_positions[0], current_y - 30),
-                        rank_icons[i],
-                        font=self.medal_font,
-                        fill=font_color,
-                    )
-
-                name_x = col_positions[1]
-                if is_unbound_official:
-                    badge_text = "未绑定QQ"
-                    badge_width = (
-                        self._text_size(draw, badge_text, self.id_font)[0] + 16
-                    )
-                    badge_height = 26
-                    badge_y = current_y + 3
-                    draw.rounded_rectangle(
-                        [
-                            name_x,
-                            badge_y,
-                            name_x + badge_width,
-                            badge_y + badge_height,
-                        ],
-                        radius=8,
-                        fill=(115, 125, 150, 230),
-                    )
-                    self._draw_text_safe(
-                        draw,
-                        pilmoji_holder,
-                        img,
-                        (name_x + 8, badge_y + 4),
-                        badge_text,
-                        font=self.id_font,
-                        fill=(255, 255, 255, 255),
-                    )
-                    name_x += badge_width + 10
-
-                max_name_width = col_positions[2] - name_x - 20
-                try:
-                    if self.body_font.getbbox(display_name)[2] > max_name_width:
-                        while (
-                            self.body_font.getbbox(display_name + "...")[2]
-                            > max_name_width
-                            and len(display_name) > 0
-                        ):
-                            display_name = display_name[:-1]
-                        display_name += "..."
-                except Exception:
-                    pass
-
-                self._draw_text_safe(
-                    draw,
-                    pilmoji_holder,
-                    img,
-                    (name_x, current_y),
-                    display_name,
-                    font=self.body_font,
-                    fill=font_color,
-                )
-                disp_uid = (
-                    f"{user_id[:4]}…{user_id[-4:]}"
-                    if isinstance(user_id, str) and len(user_id) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in user_id)
-                    else user_id
-                )
-                id_text = f"{user_name} ID: {disp_uid}"
-                max_id_width = col_positions[2] - col_positions[1] - 20
-                try:
-                    if self.id_font.getbbox(id_text)[2] > max_id_width:
-                        while (
-                            self.id_font.getbbox(id_text + "...")[2] > max_id_width
-                            and len(id_text) > 0
-                        ):
-                            id_text = id_text[:-1]
-                        id_text += "..."
-                except Exception:
-                    pass
-                self._draw_text_safe(
-                    draw,
-                    pilmoji_holder,
-                    img,
-                    (col_positions[1], current_y + 32),
-                    id_text,
-                    font=self.id_font,
                     fill=header_color,
+                    anchor="mm",
                 )
-                self._draw_text_safe(
-                    draw,
-                    pilmoji_holder,
-                    img,
-                    (col_positions[2], current_y),
-                    score,
-                    font=self.body_font,
-                    fill=score_color,
-                )
-                self._draw_text_safe(
-                    draw,
-                    pilmoji_holder,
-                    img,
-                    (col_positions[3], current_y),
-                    accuracy,
-                    font=self.body_font,
-                    fill=accuracy_color,
-                )
-                self._draw_text_safe(
-                    draw,
-                    pilmoji_holder,
-                    img,
-                    (col_positions[4], current_y),
-                    str(attempts),
-                    font=self.body_font,
-                    fill=font_color,
-                )
+            else:
+                for i, row in enumerate(rows):
+                    user_id = str(row[0])
+                    user_name = str(row[1] or "").strip()
+                    custom_name = str(row[2]).strip() if len(row) > 2 and row[2] else None
+                    score = str(row[3] if len(row) > 3 else 0)
+                    attempts_raw = row[4] if len(row) > 4 else 0
+                    correct_raw = row[5] if len(row) > 5 else 0
 
-                separator_y = current_y + 60
-                if i < len(rows) - 1:
-                    draw.line(
-                        [(30, separator_y), (width - 30, separator_y)],
-                        fill=(200, 200, 210, 128),
+                    attempts = int(attempts_raw or 0)
+                    correct = int(correct_raw or 0)
+                    preferred = custom_name if custom_name else user_name
+                    if self.display_name_resolver:
+                        display_name = self.display_name_resolver(user_id, preferred)
+                    else:
+                        display_name = preferred or "未知用户"
+                    accuracy = (
+                        f"{(correct * 100 / attempts if attempts > 0 else 0):.1f}%"
+                    )
+
+                    row_bg = medal_tints[i] if i < 3 else (
+                        (255, 255, 255, 150) if i % 2 == 0 else (246, 249, 255, 130)
+                    )
+                    draw.rounded_rectangle(
+                        [28, current_y, width - 28, current_y + item_height - 8],
+                        radius=12,
+                        fill=row_bg,
+                        outline=(212, 220, 236, 150),
                         width=1,
                     )
-                current_y += 70
 
-            footer_text = (
-                f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
+                    rank = i + 1
+                    row_mid_y = current_y + (item_height - 8) // 2
+                    rank_num_align_x = 128
+                    if i < 3:
+                        self._draw_text_safe(
+                            draw,
+                            pilmoji_holder,
+                            img,
+                            (col_positions[0] + 6, current_y - 12),
+                            rank_icons[i],
+                            font=self.medal_font,
+                            fill=font_color,
+                        )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (rank_num_align_x, row_mid_y),
+                        str(rank),
+                        font=self.body_font,
+                        fill=font_color,
+                        anchor="rm",
+                    )
+
+                    name_x = col_positions[1]
+                    max_name_width = col_positions[2] - name_x - 20
+                    display_name = self._truncate_to_width(
+                        draw, display_name, self.body_font, max_name_width
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (name_x, current_y + 10),
+                        display_name,
+                        font=self.body_font,
+                        fill=font_color,
+                    )
+                    disp_uid = (
+                        f"{user_id[:4]}…{user_id[-4:]}"
+                        if isinstance(user_id, str) and len(user_id) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in user_id)
+                        else user_id
+                    )
+                    if user_name and custom_name and display_name != user_name:
+                        id_text = f"原名: {user_name} · ID: {disp_uid}"
+                    else:
+                        id_text = f"ID: {disp_uid}"
+                    id_text = self._truncate_to_width(
+                        draw, id_text, self.id_font, max_name_width
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (col_positions[1], current_y + 40),
+                        id_text,
+                        font=self.id_font,
+                        fill=header_color,
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (col_positions[2], row_mid_y),
+                        score,
+                        font=self.body_font,
+                        fill=score_color,
+                        anchor="lm",
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (col_positions[3], row_mid_y),
+                        accuracy,
+                        font=self.body_font,
+                        fill=accuracy_color,
+                        anchor="lm",
+                    )
+                    self._draw_text_safe(
+                        draw,
+                        pilmoji_holder,
+                        img,
+                        (col_positions[4], row_mid_y),
+                        str(attempts),
+                        font=self.body_font,
+                        fill=font_color,
+                        anchor="lm",
+                    )
+
+                    current_y += item_height
+
+            footer_text = f"更新于 {datetime.now().strftime('%Y-%m-%d %H:%M')}"
             self._draw_text_safe(
                 draw,
                 pilmoji_holder,
                 img,
-                (center_x, height - 25),
+                (center_x, height - 24),
                 footer_text,
                 font=self.id_font,
                 fill=header_color,

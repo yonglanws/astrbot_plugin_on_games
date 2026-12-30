@@ -283,7 +283,7 @@ class AudioService:
             self.executor, self._probe_duration_sync, audio_path
         )
         if total_duration <= 0:
-            total_duration = 180.0
+            total_duration = 95.0
 
         clip_duration = max(3.0, self._config_float(self.config, "clip_duration_seconds", 10.0))
         speed = float(speed or 1.0)

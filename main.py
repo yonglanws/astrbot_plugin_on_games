@@ -7,6 +7,8 @@ import random
 import re
 import time
 import unicodedata
+from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -366,6 +368,8 @@ class OnGamesPlugin(Star):  # type: ignore
         self.session_locks: dict[str, asyncio.Lock] = {}
         self.last_game_end_time: dict[str, float] = {}
         self.game_sessions: dict[str, Round] = {}
+        self._recent_ids: dict[tuple[str, str], deque[int]] = {}
+        self._pick_session_var: ContextVar[str] = ContextVar("on_games_pick_session", default="")
 
         self._background_tasks: set[asyncio.Task] = set()
         self._init_task: Optional[asyncio.Task] = None
@@ -939,7 +943,7 @@ class OnGamesPlugin(Star):  # type: ignore
             await event.send(event.plain_result(plain))
 
     def _build_footer(self, event: AstrMessageEvent, game: Optional[str] = None) -> list[str]:
-        """结算消息尾部：官机附当前游戏的排行榜/查分按钮，绑定与解绑放在最下面。
+        """结算消息尾部：官机附当前游戏的个人分数、排行榜与快捷入口按钮。
 
         官机按钮一律不带 on 前缀（官机指令本身就是按钮形式），普通 QQ 不加按钮。
         """
@@ -1053,16 +1057,33 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _load_card_image(self, card: dict) -> Optional[Image.Image]:
         return await self.assets.fetch_image(card["image_key"])
 
+    def _pick_avoiding_recent(
+        self, session_id: str, game: str, pool: list[dict]
+    ) -> dict:
+        if not session_id:
+            return random.choice(pool)
+        key = (session_id, game)
+        dq = self._recent_ids.get(key)
+        if dq is None:
+            dq = deque(maxlen=20)
+            self._recent_ids[key] = dq
+        recent_set = set(dq)
+        filtered = [item for item in pool if item["id"] not in recent_set]
+        chosen = random.choice(filtered if filtered else pool)
+        dq.append(chosen["id"])
+        return chosen
+
     async def _load_random_card(self) -> Optional[tuple[dict, Image.Image]]:
         if not self.cards:
             return None
+        session_id = self._pick_session_var.get()
         tried: set[int] = set()
         max_attempts = min(6, len(self.cards))
         for _ in range(max_attempts):
             candidates = [c for c in self.cards if c["id"] not in tried]
             if not candidates:
                 break
-            card = random.choice(candidates)
+            card = self._pick_avoiding_recent(session_id, GAME_CARD, candidates)
             tried.add(card["id"])
             try:
                 # 单次尝试限制 30s，配合整体开局总超时防止慢源长期锁群。
@@ -1089,13 +1110,14 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _load_random_jacket_song(self) -> Optional[tuple[dict, Image.Image]]:
         if not self.songs:
             return None
+        session_id = self._pick_session_var.get()
         tried: set[int] = set()
         max_attempts = min(6, len(self.songs))
         for _ in range(max_attempts):
             candidates = [s for s in self.songs if s["id"] not in tried]
             if not candidates:
                 break
-            song = random.choice(candidates)
+            song = self._pick_avoiding_recent(session_id, GAME_JACKET, candidates)
             tried.add(song["id"])
             try:
                 image = await asyncio.wait_for(
@@ -1113,6 +1135,7 @@ class OnGamesPlugin(Star):  # type: ignore
         """返回 (song, clip_path, score, game_type, effect_display)。"""
         if not self.songs:
             return None
+        session_id = self._pick_session_var.get()
         tried: set[int] = set()
         max_attempts = min(5, len(self.songs))
 
@@ -1137,7 +1160,7 @@ class OnGamesPlugin(Star):  # type: ignore
             candidates = [s for s in self.songs if s["id"] not in tried]
             if not candidates:
                 break
-            song = random.choice(candidates)
+            song = self._pick_avoiding_recent(session_id, GAME_SONG, candidates)
             tried.add(song["id"])
             try:
                 clip_path = await asyncio.wait_for(
@@ -1309,6 +1332,7 @@ class OnGamesPlugin(Star):  # type: ignore
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
+            _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
                     self._prepare_song_round(mode_key),
@@ -1318,6 +1342,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 logger.warning("[OurNotes] 猜歌开局准备超时")
                 yield event.plain_result("音频或选项图加载超时，请稍后再试。")
                 return
+            finally:
+                self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "音频加载失败，请稍后再试。")
                 return
@@ -1493,6 +1519,12 @@ class OnGamesPlugin(Star):  # type: ignore
                     is_correct,
                 )
 
+                if not is_correct and not is_official and first_correct_time is None:
+                    rem = max(0, guesses_per_user - user_guess_counts[key])
+                    await answer_event.send(
+                        answer_event.plain_result(f"❌ 不对哦（剩余 {rem} 次机会）")
+                    )
+
                 if should_stop_after_db:
                     controller.stop()
 
@@ -1531,7 +1563,8 @@ class OnGamesPlugin(Star):  # type: ignore
                     False,
                 )
 
-            correct_name = song["title"]
+            band_name = str(song.get("band_name") or "").strip()
+            correct_name = f"{song['title']}（{band_name}）" if band_name else song["title"]
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
@@ -1627,6 +1660,7 @@ class OnGamesPlugin(Star):  # type: ignore
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
+            _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
                     self._prepare_card_round(),
@@ -1636,6 +1670,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 logger.warning("[OurNotes] 猜卡面开局准备超时")
                 yield event.plain_result("卡面加载超时，请稍后再试。")
                 return
+            finally:
+                self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "卡面加载失败，请稍后再试。")
                 return
@@ -1795,6 +1831,10 @@ class OnGamesPlugin(Star):  # type: ignore
                 else:
                     total_guesses += 1
                     any_genuine_attempt = True
+                    if not is_official and first_correct_time is None:
+                        await answer_event.send(
+                            answer_event.plain_result(f"❌ 不是「{answer_text}」哦。")
+                        )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
                         failed_attempters.append(
@@ -1870,8 +1910,13 @@ class OnGamesPlugin(Star):  # type: ignore
                 await asyncio.to_thread(self.db.update_stats_batch, batch_records)
 
             correct_name = round_data.display_answer
+            extra_tags = []
             if card.get("kind") == "support" and card.get("title"):
-                correct_name = f"{correct_name}（{card['title']}）"
+                extra_tags.append(str(card["title"]))
+            if card.get("rarity_label"):
+                extra_tags.append(str(card["rarity_label"]))
+            extra_tags.append("成员卡" if card.get("kind") == "member" else "支援卡")
+            correct_name = f"{correct_name}（{' · '.join(extra_tags)}）"
 
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
@@ -1968,6 +2013,7 @@ class OnGamesPlugin(Star):  # type: ignore
             initiator_id, initiator_platform = await self._get_account_identity(event)
             initiator_name = event.get_sender_name() or initiator_id
 
+            _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
                     self._prepare_jacket_round(),
@@ -1977,6 +2023,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 logger.warning("[OurNotes] 猜曲绘开局准备超时")
                 yield event.plain_result("曲绘加载超时，请稍后再试。")
                 return
+            finally:
+                self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "曲绘加载失败，请稍后再试。")
                 return
@@ -2113,6 +2161,10 @@ class OnGamesPlugin(Star):  # type: ignore
                 else:
                     total_guesses += 1
                     any_genuine_attempt = True
+                    if not is_official and first_correct_time is None:
+                        await answer_event.send(
+                            answer_event.plain_result(f"❌ 不是《{answer_text}》哦。")
+                        )
                     if key not in recorded_attempts:
                         recorded_attempts.add(key)
                         failed_attempters.append(
@@ -2186,7 +2238,8 @@ class OnGamesPlugin(Star):  # type: ignore
             if batch_records:
                 await asyncio.to_thread(self.db.update_stats_batch, batch_records)
 
-            correct_name = song["title"]
+            band_name = str(song.get("band_name") or "").strip()
+            correct_name = f"{song['title']}（{band_name}）" if band_name else song["title"]
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
@@ -2260,7 +2313,7 @@ class OnGamesPlugin(Star):  # type: ignore
             "【猜曲绘】\n"
             "on猜曲绘 / 猜曲绘 - 根据处理后的曲绘猜歌名\n\n"
             "【账号与数据】\n"
-            "绑定/解绑请使用中央命令：/绑定QQ 你的QQ号、/验证QQ 6位验证码、/解绑QQ。\n"
+            "退出本局 - 提前结束当前回合\n"
             "on分数 - 查看总分与三个游戏的详细数据\n"
             "on猜歌排行榜 - 猜歌排行榜\n"
             "on猜卡面排行榜 - 猜卡面排行榜\n"
@@ -2318,14 +2371,7 @@ class OnGamesPlugin(Star):  # type: ignore
         }.get(raw_platform, raw_platform)
 
         identity_lines = [f"🌐 平台: {platform_display}"]
-        if platform == OFFICIAL_PLATFORM_NAME and user_id == raw_user_id:
-            identity_lines.extend(
-                [
-                    "当前官方机器人账号尚未绑定QQ号。",
-                    "请先发送 /绑定QQ 你的QQ号，完成邮箱验证后再使用。",
-                ]
-            )
-        elif (
+        if (
             raw_platform == OFFICIAL_PLATFORM_NAME
             and platform == DEFAULT_PLATFORM_NAME
         ) or user_id != raw_user_id:
@@ -2358,7 +2404,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 f"🎯 正确率: {accuracy:.1f}%",
                 f"🎮 作答次数: {attempts} 次",
                 f"✅ 答对次数: {correct} 次",
-                f"🏅 当前排名: 第 {rank} 名",
+                f"🏅 当前排名: {f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
             ]
         else:
             score = sum(int(v[0] or 0) for v in stats.values())
@@ -2379,7 +2425,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 f"🎯 总正确率: {accuracy:.1f}%",
                 f"🎮 总作答次数: {attempts} 次",
                 f"✅ 总答对次数: {correct} 次",
-                f"🏅 当前排名: 第 {rank} 名",
+                f"🏅 当前排名: {f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
                 "",
             ]
             for g in GAMES:
