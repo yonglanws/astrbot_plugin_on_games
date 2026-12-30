@@ -377,31 +377,17 @@ async def test_card_waiter_wrong_then_right_not_double_counted_and_quit_rules(
         post_win_quit = _RichEvent("退出本局", user_id="30001", name="路人", group="555")
 
         answers = [blacklisted_quit, wrong_guess, right_guess, post_win_quit]
-
-        def _seq_waiter(timeout=30, **kwargs):
-            def deco(func):
-                async def wrapper(event, session_filter=None, **kw):
-                    class _Ctrl:
-                        def __init__(self):
-                            self.stopped = False
-
-                        def stop(self):
-                            self.stopped = True
-
-                    ctrl = _Ctrl()
-                    for ans in answers:
-                        if ctrl.stopped:
-                            break
-                        await func(ctrl, ans)
-
-                return wrapper
-
-            return deco
-
-        monkeypatch.setattr(plugin_main, "session_waiter", _seq_waiter)
-
         initiator = _RichEvent("on猜卡面", user_id="10001", name="发起者", group="555")
         outputs = [item async for item in plugin._guess_card_impl(initiator)]
+        sid = "aiocqhttp:GroupMessage:555"
+        assert sid in plugin._rounds
+        for ans in answers:
+            if sid not in plugin._rounds:
+                break
+            await plugin._handle_round_input(ans)
+        settled = await plugin._finalize_round(sid, event=right_guess, reason="bonus")
+        if settled:
+            outputs.append(("plain", settled))
 
         # Winner announcement must win over post-win quit.
         assert any(
@@ -416,7 +402,10 @@ async def test_card_waiter_wrong_then_right_not_double_counted_and_quit_rules(
         # Ensure reward_stop_task was cancelled and removed from _background_tasks.
         await asyncio.sleep(0)
         assert not any(
-            not t.done() and t is not plugin._init_task and t is not plugin._cleanup_task
+            not t.done()
+            and t is not plugin._init_task
+            and t is not plugin._cleanup_task
+            and t is not plugin._watchdog_task
             for t in plugin._background_tasks
         )
     finally:
@@ -463,43 +452,27 @@ async def test_song_waiter_commits_db_before_stop_and_ignores_post_stop_answers(
 
         monkeypatch.setattr(plugin.db, "update_stats", _spy_update_stats)
 
-        # Custom waiter runner that delivers two concurrent correct answers at once.
-        def _concurrent_waiter(timeout=30, **kwargs):
-            def deco(func):
-                async def wrapper(event, session_filter=None, **kw):
-                    class _Ctrl:
-                        def __init__(self):
-                            self.stopped = False
-
-                        def stop(self):
-                            order.append("stop")
-                            self.stopped = True
-
-                    ctrl = _Ctrl()
-                    ev_unicode = _RichEvent("²", user_id="20003", name="丙", group="666")
-                    ev1 = _RichEvent("1", user_id="20001", name="甲", group="666")
-                    ev2 = _RichEvent("1", user_id="20002", name="乙", group="666")
-                    await func(ctrl, ev_unicode)
-                    await asyncio.gather(func(ctrl, ev1), func(ctrl, ev2))
-
-                return wrapper
-
-            return deco
-
-        monkeypatch.setattr(plugin_main, "session_waiter", _concurrent_waiter)
-
         initiator = _RichEvent("on猜歌", user_id="10001", name="发起者", group="666")
         outputs = [item async for item in plugin._guess_song_impl(initiator, "normal")]
+        sid = "aiocqhttp:GroupMessage:666"
+        assert sid in plugin._rounds
+        ev_unicode = _RichEvent("²", user_id="20003", name="丙", group="666")
+        ev1 = _RichEvent("1", user_id="20001", name="甲", group="666")
+        ev2 = _RichEvent("1", user_id="20002", name="乙", group="666")
+        await plugin._handle_round_input(ev_unicode)
+        await asyncio.gather(
+            plugin._handle_round_input(ev1),
+            plugin._handle_round_input(ev2),
+        )
+        # Round already finalized synchronously on win (reward_valid_time=0)
+        assert sid not in plugin._rounds
         assert any(
             isinstance(x, tuple) and x[0] == "plain" and "答对了" in x[1]
-            for x in outputs
-        )
+            for x in ev1.sent + ev2.sent
+        ), (ev1.sent, ev2.sent)
 
-        # DB write must happen BEFORE controller.stop()!
-        assert "stop" in order
         db_entries = [x for x in order if x.startswith("db:")]
         assert len(db_entries) == 1, order
-        assert order.index(db_entries[0]) < order.index("stop"), order
         # Second concurrent player must NOT receive a 0-score correct_attempts row.
         assert plugin.db.get_user_game_stats("20002", "aiocqhttp", "song") is None
     finally:
@@ -956,31 +929,18 @@ async def test_waiter_send_error_does_not_abort_and_bonus_calls_keep(tmp_path: P
         wrong_ev = _FlakyWrongEvent("2", user_id="20001", name="甲", group="777")
         win_ev = _RecordingWinEvent("1", user_id="20002", name="乙", group="777")
 
-        def _seq_waiter(timeout=30, **kwargs):
-            def deco(func):
-                async def wrapper(event, session_filter=None, **kw):
-                    class _Ctrl:
-                        def keep(self, timeout=0):
-                            kept_timeouts.append(timeout)
-
-                        def stop(self):
-                            pass
-
-                    ctrl = _Ctrl()
-                    await func(ctrl, wrong_ev)
-                    await func(ctrl, win_ev)
-
-                return wrapper
-
-            return deco
-
-        monkeypatch.setattr(plugin_main, "session_waiter", _seq_waiter)
         initiator = _RichEvent("on猜歌", user_id="10001", name="发起者", group="777")
-        outputs = [item async for item in plugin._guess_song_impl(initiator, "normal")]
-
-        assert any(isinstance(x, tuple) and x[0] == "plain" and "乙答对了" in x[1] for x in outputs), outputs
-        assert kept_timeouts == [3]
+        _ = [item async for item in plugin._guess_song_impl(initiator, "normal")]
+        sid = "aiocqhttp:GroupMessage:777"
+        assert sid in plugin._rounds
+        await plugin._handle_round_input(wrong_ev)
+        await plugin._handle_round_input(win_ev)
+        r_cur = plugin._rounds[sid]
+        assert r_cur["first_correct_time"] is not None
+        assert r_cur["bonus_deadline_ts"] > r_cur["first_correct_time"]
         assert not any("答对了" in t or "猜中了" in t for t in sent_notices), sent_notices
+        settled = await plugin._finalize_round(sid, event=win_ev, reason="bonus")
+        assert settled and "乙答对了" in settled, settled
     finally:
         await plugin.terminate()
 
@@ -1145,11 +1105,21 @@ async def test_on_song_ux_order_nonstarter_quit_duplicate_and_toggle(tmp_path: P
 
     monkeypatch.setattr(plugin, "_prepare_song_round", _fake_prepare)
     monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
-    monkeypatch.setattr(plugin_main, "session_waiter", _fake_waiter)
     try:
         plugin._data_ready = True
         ev = _OrderEv("on猜歌", user_id="starter", name="发起", group="888")
-        out = "\n".join(x[1] for x in [i async for i in plugin._guess_song_impl(ev, "normal")] if isinstance(x, tuple))
+        _ = [i async for i in plugin._guess_song_impl(ev, "normal")]
+        sid = "aiocqhttp:GroupMessage:888"
+        assert sid in plugin._rounds
+        for ae in (
+            _OrderEv("退出本局", user_id="other", name="路人", group="888"),
+            _OrderEv("2", user_id="u1", name="甲", group="888"),
+            _OrderEv("2", user_id="u1", name="甲", group="888"),  # duplicate
+            _OrderEv("1", user_id="u1", name="甲", group="888"),  # 2nd real try -> win
+            _OrderEv("2", user_id="u2", name="乙", group="888"),  # wrong in bonus window
+        ):
+            await plugin._handle_round_input(ae)
+        out = await plugin._finalize_round(sid, event=ev, reason="bonus") or ""
         assert sent_order == ["audio", "intro", "image"], sent_order
         assert "甲答对了" in out, out
         assert any("只有发起者" in t for t in sent_plain), sent_plain
@@ -1158,3 +1128,71 @@ async def test_on_song_ux_order_nonstarter_quit_duplicate_and_toggle(tmp_path: P
         assert plugin.db.get_user_all_stats("u2", "aiocqhttp") == {}
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_on_games_hot_reload_preserves_round_cooldown_and_recent(tmp_path: Path, monkeypatch):
+    import time
+
+    sid = "aiocqhttp:GroupMessage:999"
+    p1 = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        reward_valid_time=0,
+        game_cooldown_seconds=30,
+        song_guesses_per_user=2,
+    )
+    p1._data_ready = True
+    p1.last_game_end_time["other_grp"] = time.time()
+    p1._pick_avoiding_recent(sid, "song", p1.songs[:3])
+    song_opts = p1.songs[:12]
+    fake_clip = tmp_path / "c.mp3"
+    fake_clip.write_bytes(b"mp3")
+    fake_opt = tmp_path / "o.png"
+    fake_opt.write_bytes(b"png")
+
+    async def _fake_prepare(_mode):
+        return (song_opts[0], str(fake_clip), 2, "guess_song_normal", "普通", song_opts, 1, str(fake_opt)), None
+
+    async def _noop_reveal(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(p1, "_prepare_song_round", _fake_prepare)
+    monkeypatch.setattr(p1, "_send_reveal_image", _noop_reveal)
+    ev0 = _RichEvent("on猜歌", user_id="starter", name="发起", group="999")
+    _ = [i async for i in p1._guess_song_impl(ev0, "normal")]
+    assert sid in p1._rounds
+    # Wrong guess before hot-reload must persist!
+    await p1._handle_round_input(_RichEvent("2", user_id="u_rld", name="阿明", group="999"))
+    assert p1._rounds[sid]["user_guess_counts"]["u_rld\taiocqhttp"] == 1
+    await p1.terminate()
+
+    # Fresh plugin instance #2 reloads snapshot from disk
+    p2 = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        reward_valid_time=0,
+        game_cooldown_seconds=30,
+        song_guesses_per_user=2,
+    )
+    p2._data_ready = True
+    monkeypatch.setattr(p2, "_send_reveal_image", _noop_reveal)
+    p2._restore_runtime_state()
+    try:
+        assert sid in p2._rounds
+        assert "other_grp" in p2.last_game_end_time
+        assert len(p2._recent_ids[(sid, "song")]) == 1
+        assert p2._rounds[sid]["user_guess_counts"]["u_rld\taiocqhttp"] == 1
+        # Duplicate wrong guess after reload STILL blocked without burning last chance!
+        dup_ev = _RichEvent("2", user_id="u_rld", name="阿明", group="999")
+        await p2._handle_round_input(dup_ev)
+        assert p2._rounds[sid]["user_guess_counts"]["u_rld\taiocqhttp"] == 1
+        # Winning guess after reload settles immediately and awards score!
+        win_ev = _RichEvent("1", user_id="u_rld", name="阿明", group="999")
+        await p2._handle_round_input(win_ev)
+        assert sid not in p2._rounds
+        stats = p2.db.get_user_game_stats("u_rld", "aiocqhttp", "song")
+        assert stats and stats[0] == 2 and stats[2] == 1, stats
+        assert any(isinstance(x, tuple) and "阿明答对了" in x[1] for x in win_ev.sent), win_ev.sent
+    finally:
+        await p2.terminate()

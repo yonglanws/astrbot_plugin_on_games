@@ -266,9 +266,24 @@ def _config(**overrides) -> dict:
 
 
 async def _run_game(plugin, event, game_impl):
-    """运行一局，返回所有发送结果。"""
+    """运行一局，并通过真实状态机提交模拟作答与结算。"""
     async for _ in game_impl(event):
         pass
+    sid = plugin_main._normalized_session_id(event)
+    if sid in plugin._rounds and ANSWER_EVENT_FACTORY is not None:
+        last_ev = event
+        for ans in list(SIMULATED_ANSWERS):
+            if sid not in plugin._rounds:
+                break
+            ans_ev = ANSWER_EVENT_FACTORY() if ans == "__CORRECT__" else FakeEvent(ans, user_id="20001", name="答题者")
+            if ans_ev is None:
+                break
+            last_ev = ans_ev
+            await plugin._handle_round_input(ans_ev)
+        if sid in plugin._rounds:
+            await plugin._finalize_round(sid, event=last_ev, reason="bonus")
+        if last_ev is not event and getattr(last_ev, "sent", None):
+            event.sent.extend(last_ev.sent)
     return event.sent
 
 
