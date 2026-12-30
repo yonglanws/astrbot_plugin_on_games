@@ -1150,7 +1150,7 @@ async def test_on_song_ux_order_nonstarter_quit_duplicate_and_toggle(tmp_path: P
         plugin._data_ready = True
         ev = _OrderEv("on猜歌", user_id="starter", name="发起", group="888")
         out = "\n".join(x[1] for x in [i async for i in plugin._guess_song_impl(ev, "normal")] if isinstance(x, tuple))
-        assert sent_order == ["image", "intro", "audio"], sent_order
+        assert sent_order == ["audio", "intro", "image"], sent_order
         assert "甲答对了" in out, out
         assert any("只有发起者" in t for t in sent_plain), sent_plain
         assert any("已经猜过了" in t for t in sent_plain), sent_plain

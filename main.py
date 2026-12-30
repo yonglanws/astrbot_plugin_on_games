@@ -1494,11 +1494,11 @@ class OnGamesPlugin(Star):  # type: ignore
             )
             self.game_sessions[session_id] = round_data
 
-            # 发送选项图 → 开局文字/按钮 → 音频（避免先听音频却看不到编号选项）
+            # 发送音频 → 开局文字/按钮 → 选项图
             try:
-                await self._send_image_path(event, options_image_path)
-                await self._send_intro(event, intro, options_count=len(options))
                 await event.send(event.chain_result([Comp.Record(file=str(clip_path))]))
+                await self._send_intro(event, intro, options_count=len(options))
+                await self._send_image_path(event, options_image_path)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜歌发送失败: {exc}", exc_info=True)
                 yield event.plain_result("消息发送失败，本局已中断")
