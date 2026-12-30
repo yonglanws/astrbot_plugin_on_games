@@ -2605,10 +2605,23 @@ class OnGamesPlugin(Star):  # type: ignore
 
         if not game:
             # 三个游戏的排行榜相互独立，必须指定游戏。
-            yield event.plain_result(
-                "猜歌、猜卡面、猜曲绘的排行榜是分开的哦~\n"
-                "发送「猜歌排行榜」「猜卡面排行榜」或「猜曲绘排行榜」查看对应排行榜。"
+            tip = (
+                "猜歌、猜卡面、猜曲绘的排行榜是分开的：\n"
+                "发送「猜歌排行榜」「猜卡面排行榜」或「猜曲绘排行榜」。"
             )
+            if (
+                self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+                and bool(self.config.get("native_buttons_enabled", True))
+                and can_use_native_keyboard(event)
+            ):
+                if await self.qq_buttons.send_text(
+                    self.context,
+                    event,
+                    tip,
+                    menu_or_score_buttons(self._get_quick_entries()),
+                ):
+                    return
+            yield event.plain_result(tip)
             return
 
         count = int(self.config.get("ranking_display_count", 10) or 10)
@@ -2637,7 +2650,20 @@ class OnGamesPlugin(Star):  # type: ignore
                 self.images.create_ranking_image, rows, title
             )
         if path:
-            yield event.image_result(path)
+            if (
+                self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
+                and bool(self.config.get("native_buttons_enabled", True))
+                and can_use_native_keyboard(event)
+            ):
+                await self._send_image_path(event, path)
+                await self.qq_buttons.send_text(
+                    self.context,
+                    event,
+                    f"🏆 {GAME_LABELS[game]}排行",
+                    menu_or_score_buttons(self._get_quick_entries(), game=game),
+                )
+            else:
+                yield event.image_result(path)
         else:
             yield event.plain_result("生成排行榜图片时出错，请联系管理员。")
 
