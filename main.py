@@ -1443,7 +1443,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
             except asyncio.TimeoutError:
                 logger.warning("[OurNotes] 猜歌开局准备超时")
-                yield event.plain_result("音频或选项图加载超时，请稍后再试。")
+                yield event.plain_result("加载超时，请稍后重试")
                 return
             finally:
                 self._pick_session_var.reset(_tok)
@@ -1491,7 +1491,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self._send_image_path(event, options_image_path)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜歌发送失败: {exc}", exc_info=True)
-                yield event.plain_result("发送游戏消息失败，游戏中断。")
+                yield event.plain_result("消息发送失败，本局已中断")
                 return
 
             game_started = True
@@ -1674,20 +1674,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = (
-                        f"🎉 {names}答对了！获得{score}分！\n正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names}答对了！(+{score}分)\n答案：{correct_name}"
                 else:
-                    result_text = (
-                        f"🎉 恭喜以下玩家答对！每人获得{score}分！\n"
-                        f"{names}\n\n正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names} 答对了！(每人+{score}分)\n答案：{correct_name}"
             elif quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
+                result_text = f"⏹️ 已结束｜答案：{correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
+                result_text = f"❌ 无人答对｜答案：{correct_name}"
             else:
-                result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
+                result_text = f"⏰ 时间到｜答案：{correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_SONG, result_text)
@@ -1770,7 +1765,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
             except asyncio.TimeoutError:
                 logger.warning("[OurNotes] 猜卡面开局准备超时")
-                yield event.plain_result("卡面加载超时，请稍后再试。")
+                yield event.plain_result("卡面加载超时，请稍后重试")
                 return
             finally:
                 self._pick_session_var.reset(_tok)
@@ -1823,7 +1818,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self._send_image_path(event, compressed)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜卡面发送失败: {exc}", exc_info=True)
-                yield event.plain_result("发送游戏消息失败，游戏中断。")
+                yield event.plain_result("消息发送失败，本局已中断")
                 return
 
             game_started = True
@@ -2021,21 +2016,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = (
-                        f"🎉 {names}答对了！获得{difficulty}分！\n"
-                        f"正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names}答对了！(+{difficulty}分)\n答案：{correct_name}"
                 else:
-                    result_text = (
-                        f"🎉 恭喜以下玩家答对！每人获得{difficulty}分！\n"
-                        f"{names}\n\n正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names} 答对了！(每人+{difficulty}分)\n答案：{correct_name}"
             elif quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
+                result_text = f"⏹️ 已结束｜答案：{correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
+                result_text = f"❌ 无人答对｜答案：{correct_name}"
             else:
-                result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
+                result_text = f"⏰ 时间到｜答案：{correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_CARD, result_text)
@@ -2117,7 +2106,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 )
             except asyncio.TimeoutError:
                 logger.warning("[OurNotes] 猜曲绘开局准备超时")
-                yield event.plain_result("曲绘加载超时，请稍后再试。")
+                yield event.plain_result("曲绘加载超时，请稍后重试")
                 return
             finally:
                 self._pick_session_var.reset(_tok)
@@ -2148,7 +2137,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self._send_image_path(event, compressed)
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜曲绘发送失败: {exc}", exc_info=True)
-                yield event.plain_result("发送游戏消息失败，游戏中断。")
+                yield event.plain_result("消息发送失败，本局已中断")
                 return
 
             game_started = True
@@ -2336,21 +2325,15 @@ class OnGamesPlugin(Star):  # type: ignore
             if correct_players:
                 names = "、".join(p["name"] for p in correct_players.values())
                 if len(correct_players) == 1:
-                    result_text = (
-                        f"🎉 {names}答对了！获得{actual_difficulty}分！\n"
-                        f"正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names}答对了！(+{actual_difficulty}分)\n答案：{correct_name}"
                 else:
-                    result_text = (
-                        f"🎉 恭喜以下玩家答对！每人获得{actual_difficulty}分！\n"
-                        f"{names}\n\n正确答案: {correct_name}"
-                    )
+                    result_text = f"🎉 {names} 答对了！(每人+{actual_difficulty}分)\n答案：{correct_name}"
             elif quit_ended_round:
-                result_text = f"本局已结束（仅退出本局）\n正确答案: {correct_name}"
+                result_text = f"⏹️ 已结束｜答案：{correct_name}"
             elif total_guesses > 0:
-                result_text = f"❌ 无人答对！\n正确答案: {correct_name}"
+                result_text = f"❌ 无人答对｜答案：{correct_name}"
             else:
-                result_text = f"⏰ 时间到！\n正确答案: {correct_name}"
+                result_text = f"⏰ 时间到｜答案：{correct_name}"
 
             if is_official:
                 await self._send_official_settlement(event, GAME_JACKET, result_text)
@@ -2452,7 +2435,7 @@ class OnGamesPlugin(Star):  # type: ignore
         raw_platform = self._get_event_platform_name(event)
         user_id, platform = await self._get_account_identity(event)
         if self._is_event_user_blacklisted(event, user_id):
-            yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
+            yield event.plain_result("你已被限制使用该功能")
             return
 
         text = _strip_command_prefix(event.message_str)
@@ -2665,7 +2648,7 @@ class OnGamesPlugin(Star):  # type: ignore
             else:
                 yield event.image_result(path)
         else:
-            yield event.plain_result("生成排行榜图片时出错，请联系管理员。")
+            yield event.plain_result("排行榜渲染失败，请稍后重试")
 
     # ---------- 自定义名称 ----------
 
@@ -2685,17 +2668,17 @@ class OnGamesPlugin(Star):  # type: ignore
 
         user_id, platform = await self._get_account_identity(event)
         if self._is_event_user_blacklisted(event, user_id):
-            yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
+            yield event.plain_result("你已被限制使用该功能")
             return
 
         parts = _strip_command_prefix(event.message_str).split(maxsplit=1)
         custom_name = parts[1].strip() if len(parts) > 1 else None
         if custom_name:
             if len(custom_name) > 20:
-                yield event.plain_result("自定义名称过长，请限制在20个字符以内哦~")
+                yield event.plain_result("昵称最多 20 个字符")
                 return
             if any(c in custom_name for c in ["\n", "\r", "\t", "\0"]):
-                yield event.plain_result("自定义名称包含非法字符，请重新输入~")
+                yield event.plain_result("昵称含非法字符，请重新输入")
                 return
             await asyncio.to_thread(
                 self.db.set_custom_name,
@@ -2716,9 +2699,9 @@ class OnGamesPlugin(Star):  # type: ignore
                 platform,
             )
             if cleared:
-                yield event.plain_result("好的！你的自定义名称已清除 ✨")
+                yield event.plain_result("已清除自定义昵称")
             else:
-                yield event.plain_result("你还没有设置过自定义名称哦~ 🎮")
+                yield event.plain_result("尚未设置自定义昵称")
 
     # ---------- 管理员 ----------
 
@@ -2732,7 +2715,7 @@ class OnGamesPlugin(Star):  # type: ignore
     async def reset_daily_limit(self, event: AstrMessageEvent):
         canonical_id, _ = await self._get_account_identity(event)
         if not self._is_event_super_user(event, canonical_id):
-            yield event.plain_result("只有管理员才能使用此命令哦~")
+            yield event.plain_result("仅管理员可用")
             return
 
         parts = _strip_command_prefix(event.message_str).split()
@@ -2758,7 +2741,7 @@ class OnGamesPlugin(Star):  # type: ignore
             return
         canonical_id, _ = await self._get_account_identity(event)
         if not self._is_event_super_user(event, canonical_id):
-            yield event.plain_result("只有管理员才能使用此命令哦~")
+            yield event.plain_result("仅管理员可用")
             return
 
         yield event.plain_result("正在检查 master 题库更新，请稍候…")
