@@ -1012,7 +1012,7 @@ class OnGamesPlugin(Star):  # type: ignore
             return text
         parts = []
         if include_answer:
-            parts.append(self._build_connect_link(" ", self_id, show="点击回答"))
+            parts.append(self._build_connect_link("答 ", self_id, show="点击回答"))
         parts.append(self._build_connect_link("退出本局", self_id))
         return text + "\n" + "  ".join(parts)
 
@@ -1234,10 +1234,16 @@ class OnGamesPlugin(Star):  # type: ignore
         result_text: str,
     ) -> None:
         if bool(self.config.get("native_buttons_enabled", True)) and can_use_native_keyboard(event):
+            cooldown = int(self.config.get("game_cooldown_seconds", 10) or 0)
+            payload_text = (
+                f"{result_text}\n冷却 {cooldown} 秒后可再来一局"
+                if cooldown > 0
+                else result_text
+            )
             sent = await self.qq_buttons.send_text(
                 self.context,
                 event,
-                result_text,
+                payload_text,
                 round_settlement_buttons(game, self._get_quick_entries()),
             )
             if sent:
@@ -1488,11 +1494,11 @@ class OnGamesPlugin(Star):  # type: ignore
             )
             self.game_sessions[session_id] = round_data
 
-            # 发送音频 → 开局文字 → 选项图
+            # 发送选项图 → 开局文字/按钮 → 音频（避免先听音频却看不到编号选项）
             try:
-                await event.send(event.chain_result([Comp.Record(file=str(clip_path))]))
-                await self._send_intro(event, intro, options_count=len(options))
                 await self._send_image_path(event, options_image_path)
+                await self._send_intro(event, intro, options_count=len(options))
+                await event.send(event.chain_result([Comp.Record(file=str(clip_path))]))
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[OurNotes] 猜歌发送失败: {exc}", exc_info=True)
                 yield event.plain_result("消息发送失败，本局已中断")
@@ -1511,6 +1517,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
 
             user_guess_counts: dict[tuple[str, str], int] = {}
+            user_tried_nums: dict[tuple[str, str], set[int]] = {}
             correct_players: dict[tuple[str, str], dict] = {}
             first_correct_time: Optional[float] = None
             total_guesses = 0
@@ -1518,6 +1525,7 @@ class OnGamesPlugin(Star):  # type: ignore
             any_genuine_attempt = False
             round_closed = False
             reward_stop_task: Optional[asyncio.Task] = None
+            feedback_on = bool(self.config.get("wrong_answer_feedback", True)) and not is_official
 
             @session_waiter(timeout=timeout_seconds)
             async def song_waiter(
@@ -1542,6 +1550,10 @@ class OnGamesPlugin(Star):  # type: ignore
                         return
                     if correct_players:
                         return
+                    if user_id != initiator_id and not self._is_event_super_user(answer_event, user_id):
+                        if feedback_on:
+                            await self._safe_send_plain(answer_event, "只有发起者可以结束本局")
+                        return
                     quit_ended_round = True
                     round_closed = True
                     controller.stop()
@@ -1562,6 +1574,18 @@ class OnGamesPlugin(Star):  # type: ignore
                 if key in correct_players:
                     return
                 if user_guess_counts.get(key, 0) >= guesses_per_user:
+                    if feedback_on and first_correct_time is None:
+                        await self._safe_send_plain(
+                            answer_event,
+                            f"你本轮的 {guesses_per_user} 次机会已用完",
+                        )
+                    return
+                if answer_num in user_tried_nums.get(key, ()):
+                    if feedback_on and first_correct_time is None:
+                        await self._safe_send_plain(
+                            answer_event,
+                            f"{answer_num} 号已经猜过了，换一个吧",
+                        )
                     return
 
                 is_correct = answer_num == correct_num
@@ -1607,6 +1631,10 @@ class OnGamesPlugin(Star):  # type: ignore
                     else:
                         return
 
+                if not is_correct and first_correct_time is not None:
+                    return
+
+                user_tried_nums.setdefault(key, set()).add(answer_num)
                 user_guess_counts[key] = user_guess_counts.get(key, 0) + 1
                 total_guesses += 1
                 any_genuine_attempt = True
@@ -1629,7 +1657,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     is_correct,
                 )
 
-                if not is_correct and not is_official and first_correct_time is None:
+                if not is_correct and feedback_on and first_correct_time is None and not should_stop_after_db:
                     rem = max(0, guesses_per_user - user_guess_counts[key])
                     rem_tip = f"还剩 {rem} 次" if rem > 0 else "次数用完了"
                     await self._safe_send_plain(
@@ -1834,6 +1862,7 @@ class OnGamesPlugin(Star):  # type: ignore
             correct_players: dict[tuple[str, str], dict] = {}
             first_correct_time: Optional[float] = None
             total_guesses = 0
+            feedback_on = bool(self.config.get("wrong_answer_feedback", True)) and not is_official
             quit_ended_round = False
             any_genuine_attempt = False
             round_closed = False
@@ -1861,6 +1890,10 @@ class OnGamesPlugin(Star):  # type: ignore
                     if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
                         return
                     if correct_players:
+                        return
+                    if user_id != initiator_id and not self._is_event_super_user(answer_event, user_id):
+                        if feedback_on:
+                            await self._safe_send_plain(answer_event, "只有发起者可以结束本局")
                         return
                     quit_ended_round = True
                     round_closed = True
@@ -1920,9 +1953,16 @@ class OnGamesPlugin(Star):  # type: ignore
                     else:
                         return
                 else:
+                    if first_correct_time is not None:
+                        return
                     total_guesses += 1
                     any_genuine_attempt = True
-                    if not is_official and first_correct_time is None:
+                    hits_limit = (
+                        max_guess_attempts > 0
+                        and total_guesses >= max_guess_attempts
+                        and not correct_players
+                    )
+                    if feedback_on and not hits_limit:
                         await self._safe_send_plain(
                             answer_event, f"不是「{answer_text}」"
                         )
@@ -2152,6 +2192,7 @@ class OnGamesPlugin(Star):  # type: ignore
             correct_players: dict[tuple[str, str], dict] = {}
             first_correct_time: Optional[float] = None
             total_guesses = 0
+            feedback_on = bool(self.config.get("wrong_answer_feedback", True)) and not is_official
             quit_ended_round = False
             any_genuine_attempt = False
             round_closed = False
@@ -2179,6 +2220,10 @@ class OnGamesPlugin(Star):  # type: ignore
                     if round_closed or self._is_event_user_blacklisted(answer_event, user_id):
                         return
                     if correct_players:
+                        return
+                    if user_id != initiator_id and not self._is_event_super_user(answer_event, user_id):
+                        if feedback_on:
+                            await self._safe_send_plain(answer_event, "只有发起者可以结束本局")
                         return
                     quit_ended_round = True
                     round_closed = True
@@ -2238,9 +2283,16 @@ class OnGamesPlugin(Star):  # type: ignore
                     else:
                         return
                 else:
+                    if first_correct_time is not None:
+                        return
                     total_guesses += 1
                     any_genuine_attempt = True
-                    if not is_official and first_correct_time is None:
+                    hits_limit = (
+                        max_guess_attempts > 0
+                        and total_guesses >= max_guess_attempts
+                        and not correct_players
+                    )
+                    if feedback_on and not hits_limit:
                         await self._safe_send_plain(
                             answer_event, f"不是《{answer_text}》"
                         )
@@ -2445,7 +2497,8 @@ class OnGamesPlugin(Star):  # type: ignore
             game = GAME_JACKET
 
         user_name = event.get_sender_name() or raw_user_id
-        display_name = self._get_display_name(user_id, user_name)
+        _, custom_name = await asyncio.to_thread(self.db.get_profile, user_id, platform)
+        display_name = self._get_display_name(user_id, custom_name or user_name)
         platform_display = {
             OFFICIAL_PLATFORM_NAME: "QQ官方机器人",
             DEFAULT_PLATFORM_NAME: "QQ个人号",
@@ -2458,11 +2511,36 @@ class OnGamesPlugin(Star):  # type: ignore
         ) or user_id != raw_user_id:
             identity_lines.append(f"🔗 统计账号: {user_id}")
 
+        # 今日剩余（无论是否有战绩都展示）
+        raw_limit = self.config.get("daily_play_limit", 10)
+        daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
+        per_game = bool(self.config.get("daily_limit_per_game", False))
+        if daily_limit < 0:
+            daily_line = "📅 今日剩余: 无限次数"
+        elif game:
+            plays = await asyncio.to_thread(
+                self.db.get_today_plays, user_id, platform, game if per_game else None
+            )
+            daily_line = f"📅 今日剩余: {max(0, daily_limit - plays)}次"
+        elif per_game:
+            parts = []
+            for g in GAMES:
+                plays = await asyncio.to_thread(
+                    self.db.get_today_plays, user_id, platform, g
+                )
+                parts.append(f"{GAME_LABELS[g]} {max(0, daily_limit - plays)}次")
+            daily_line = "📅 今日剩余: " + " / ".join(parts)
+        else:
+            plays = await asyncio.to_thread(
+                self.db.get_today_plays, user_id, platform, None
+            )
+            daily_line = f"📅 今日剩余: {max(0, daily_limit - plays)}次"
+
         stats = await asyncio.to_thread(self.db.get_user_all_stats, user_id, platform)
         if not stats:
             yield event.plain_result(
                 "\n".join(identity_lines)
-                + f"\n\n{user_name}，还没有玩过 OurNotes，开一局试试吧"
+                + f"\n\n{display_name}，还没有玩过 OurNotes，开一局试试吧\n{daily_line}"
             )
             return
 
@@ -2489,20 +2567,12 @@ class OnGamesPlugin(Star):  # type: ignore
             score = sum(int(v[0] or 0) for v in stats.values())
             attempts = sum(int(v[1] or 0) for v in stats.values())
             correct = sum(int(v[2] or 0) for v in stats.values())
-            rank = await asyncio.to_thread(
-                self.db.get_user_rank,
-                score,
-                None,
-                correct_attempts=correct,
-                attempts=attempts,
-            )
             accuracy = (correct * 100 / attempts) if attempts > 0 else 0
             lines = [
                 "\n".join(identity_lines),
                 f"{display_name} 的 OurNotes 战绩",
                 f"总分：{score} 分",
                 f"总正确率：{accuracy:.1f}%（{correct}/{attempts}）",
-                f"排名：{f'第 {rank} 名' if score > 0 and rank else '未上榜'}",
                 "",
             ]
             for g in GAMES:
@@ -2512,30 +2582,7 @@ class OnGamesPlugin(Star):  # type: ignore
                     f"{GAME_LABELS[g]}：{g_score} 分，{g_correct}/{g_attempts}（{g_acc:.1f}%）"
                 )
 
-        # 今日剩余
-        raw_limit = self.config.get("daily_play_limit", 10)
-        daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
-        per_game = bool(self.config.get("daily_limit_per_game", False))
-        if daily_limit < 0:
-            lines.append("📅 今日剩余: 无限次数")
-        elif game:
-            plays = await asyncio.to_thread(
-                self.db.get_today_plays, user_id, platform, game if per_game else None
-            )
-            lines.append(f"📅 今日剩余: {max(0, daily_limit - plays)}次")
-        elif per_game:
-            parts = []
-            for g in GAMES:
-                plays = await asyncio.to_thread(
-                    self.db.get_today_plays, user_id, platform, g
-                )
-                parts.append(f"{GAME_LABELS[g]} {max(0, daily_limit - plays)}次")
-            lines.append("📅 今日剩余: " + " / ".join(parts))
-        else:
-            plays = await asyncio.to_thread(
-                self.db.get_today_plays, user_id, platform, None
-            )
-            lines.append(f"📅 今日剩余: {max(0, daily_limit - plays)}次")
+        lines.append(daily_line)
 
         score_text = "\n".join(lines)
         if (
@@ -2664,6 +2711,9 @@ class OnGamesPlugin(Star):  # type: ignore
             return
 
         parts = _strip_command_prefix(event.message_str).split(maxsplit=1)
+        if len(parts) > 1 and not parts[1].strip():
+            yield event.plain_result("昵称不能为空，不带参数才会清除自定义昵称")
+            return
         custom_name = parts[1].strip() if len(parts) > 1 else None
         if custom_name:
             if len(custom_name) > 20:

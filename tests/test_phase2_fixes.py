@@ -1041,3 +1041,120 @@ async def test_native_qq_buttons_strip_on_prefix_and_send_md_first(tmp_path: Pat
     assert len(calls) == 1
     assert calls[0]["msg_type"] == 2
     assert "keyboard" in calls[0]
+
+
+@pytest.mark.asyncio
+async def test_ux_custom_name_whitespace_and_score_ux(tmp_path: Path, monkeypatch):
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, daily_play_limit=10)
+    try:
+        # New user sees 今日剩余 even with zero stats
+        new_ev = _RichEvent("on分数", user_id="newbie1", name="新手")
+        new_out = "\n".join(x[1] for x in [i async for i in plugin.show_user_score(new_ev)] if isinstance(x, tuple))
+        assert "今日剩余" in new_out
+
+        # Set custom name, verify show_user_score reflects custom_name and omits phantom combined 排名
+        _ = [i async for i in plugin.set_custom_name(_RichEvent("on自定义名称 小灯", user_id="u_ux", name="原名"))]
+        assert plugin.db.get_profile("u_ux", "aiocqhttp")[1] == "小灯"
+
+        plugin.db.update_stats("u_ux", "原名", "aiocqhttp", "song", 5, True)
+        sc_out = "\n".join(x[1] for x in [i async for i in plugin.show_user_score(_RichEvent("on分数", user_id="u_ux", name="原名"))] if isinstance(x, tuple))
+        assert "小灯" in sc_out
+        assert "排名：" not in sc_out
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_on_song_ux_order_nonstarter_quit_duplicate_and_toggle(tmp_path: Path, monkeypatch):
+    plugin = _make_minimal_plugin(
+        tmp_path,
+        monkeypatch,
+        wrong_answer_feedback=True,
+        song_guesses_per_user=2,
+        reward_valid_time=5,
+        game_cooldown_seconds=0,
+    )
+    song_opts = [{"title": f"曲{i}", "band_name": "B", "jacket_key": ""} for i in range(12)]
+    fake_clip = tmp_path / "clip.mp3"
+    fake_clip.write_bytes(b"mp3")
+    fake_opt = tmp_path / "opt.png"
+    fake_opt.write_bytes(b"png")
+    sent_order: list[str] = []
+    sent_plain: list[str] = []
+
+    async def _fake_prepare(_mode):
+        return (song_opts[0], str(fake_clip), 1, "normal", "普通", song_opts, 1, str(fake_opt)), None
+
+    class _OrderEv(_RichEvent):
+        async def send(self, result):
+            if isinstance(result, tuple):
+                kind, payload = result[0], result[1]
+                if kind == "chain":
+                    if any(type(c).__name__ == "Record" for c in payload):
+                        sent_order.append("audio")
+                    elif any(type(c).__name__ == "Image" for c in payload):
+                        sent_order.append("image")
+                    else:
+                        sent_plain.append(str(payload))
+                elif kind == "plain":
+                    if "猜歌" in payload and "秒" in payload:
+                        sent_order.append("intro")
+                    else:
+                        sent_plain.append(payload)
+                elif kind == "image":
+                    sent_order.append("image")
+            else:
+                chain = getattr(result, "chain", None) or []
+                if any(type(c).__name__ == "Record" for c in chain):
+                    sent_order.append("audio")
+                elif any(type(c).__name__ == "Image" for c in chain):
+                    sent_order.append("image")
+                else:
+                    txt = "".join(getattr(c, "text", "") for c in chain)
+                    if "猜歌" in txt and "秒" in txt:
+                        sent_order.append("intro")
+                    else:
+                        sent_plain.append(txt)
+
+    def _fake_waiter(timeout=30, **kwargs):
+        def deco(func):
+            async def wrapper(ev, session_filter=None, **kw):
+                stopped = False
+                class _Ctrl:
+                    def keep(self, timeout=0): pass
+                    def stop(self):
+                        nonlocal stopped
+                        stopped = True
+                ctrl = _Ctrl()
+                events = [
+                    _OrderEv("退出本局", user_id="other", name="路人", group="888"),
+                    _OrderEv("2", user_id="u1", name="甲", group="888"),
+                    _OrderEv("2", user_id="u1", name="甲", group="888"),  # duplicate
+                    _OrderEv("1", user_id="u1", name="甲", group="888"),  # 2nd real try -> win
+                    _OrderEv("2", user_id="u2", name="乙", group="888"),  # wrong in bonus window
+                ]
+                for ae in events:
+                    if stopped:
+                        break
+                    await func(ctrl, ae)
+            return wrapper
+        return deco
+
+    async def _noop_reveal(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(plugin, "_prepare_song_round", _fake_prepare)
+    monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
+    monkeypatch.setattr(plugin_main, "session_waiter", _fake_waiter)
+    try:
+        plugin._data_ready = True
+        ev = _OrderEv("on猜歌", user_id="starter", name="发起", group="888")
+        out = "\n".join(x[1] for x in [i async for i in plugin._guess_song_impl(ev, "normal")] if isinstance(x, tuple))
+        assert sent_order == ["image", "intro", "audio"], sent_order
+        assert "甲答对了" in out, out
+        assert any("只有发起者" in t for t in sent_plain), sent_plain
+        assert any("已经猜过了" in t for t in sent_plain), sent_plain
+        # u2 guessed wrong during bonus window -> must NOT be written to stats
+        assert plugin.db.get_user_all_stats("u2", "aiocqhttp") == {}
+    finally:
+        await plugin.terminate()
