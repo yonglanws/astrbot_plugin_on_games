@@ -598,7 +598,7 @@ class DatabaseService:
         try:
             if game:
                 return conn.execute(
-                    "SELECT s.user_id, COALESCE(p.user_name, s.user_name), "
+                    "SELECT s.user_id, COALESCE(NULLIF(p.user_name, ''), s.user_name), "
                     "p.custom_name, s.score, "
                     "s.attempts, s.correct_attempts, "
                     "CASE WHEN s.platform_name = ? AND b.official_user_id IS NULL "
@@ -623,7 +623,7 @@ class DatabaseService:
 
             return conn.execute(
                 "SELECT s.user_id, "
-                "MAX(COALESCE(p.user_name, s.user_name)), MAX(p.custom_name), "
+                "MAX(COALESCE(NULLIF(p.user_name, ''), s.user_name)), MAX(p.custom_name), "
                 "SUM(s.score), SUM(s.attempts), SUM(s.correct_attempts), "
                 "MAX(CASE WHEN s.platform_name = ? AND b.official_user_id IS NULL "
                 "THEN 1 ELSE 0 END) AS is_unbound_official "
@@ -712,17 +712,140 @@ class DatabaseService:
         finally:
             conn.close()
 
+    def try_consume_daily_play(
+        self,
+        user_id: str,
+        user_name: str,
+        platform_name: str,
+        game: str,
+        daily_limit: int,
+        per_game: bool = False,
+    ) -> tuple[bool, str]:
+        """原子校验并扣减今日次数；返回 (是否扣减成功, play_date)。"""
+        platform = self._normalize_platform(platform_name)
+        uid = str(user_id)
+        today = _today()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if daily_limit >= 0:
+                if per_game:
+                    row = conn.execute(
+                        "SELECT plays FROM daily_plays "
+                        "WHERE user_id = ? AND platform_name = ? AND game = ? AND play_date = ?",
+                        (uid, platform, game, today),
+                    ).fetchone()
+                    plays = int(row[0]) if row else 0
+                else:
+                    row = conn.execute(
+                        "SELECT COALESCE(SUM(plays), 0) FROM daily_plays "
+                        "WHERE user_id = ? AND platform_name = ? AND play_date = ?",
+                        (uid, platform, today),
+                    ).fetchone()
+                    plays = int(row[0]) if row else 0
+                if plays >= daily_limit:
+                    conn.rollback()
+                    return False, today
+            conn.execute(
+                "INSERT INTO user_profiles (user_id, platform_name, user_name) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, platform_name) DO UPDATE SET "
+                "user_name = COALESCE(NULLIF(excluded.user_name, ''), user_name)",
+                (uid, platform, user_name),
+            )
+            conn.execute(
+                "INSERT INTO daily_plays "
+                "(user_id, platform_name, game, play_date, plays) "
+                "VALUES (?, ?, ?, ?, 1) "
+                "ON CONFLICT(user_id, platform_name, game, play_date) DO UPDATE SET "
+                "plays = plays + 1",
+                (uid, platform, game, today),
+            )
+            conn.commit()
+            return True, today
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def refund_daily_play(
+        self,
+        user_id: str,
+        platform_name: str,
+        game: str,
+        play_date: Optional[str] = None,
+    ) -> bool:
+        """退还一次已预扣的每日次数（按原 play_date 防止跨午夜错退）。"""
+        platform = self._normalize_platform(platform_name)
+        uid = str(user_id)
+        target_date = play_date or _today()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "UPDATE daily_plays SET plays = plays - 1 "
+                "WHERE user_id = ? AND platform_name = ? AND game = ? AND play_date = ? AND plays > 0",
+                (uid, platform, game, target_date),
+            )
+            if cursor.rowcount <= 0:
+                conn.rollback()
+                return False
+            conn.execute(
+                "DELETE FROM daily_plays "
+                "WHERE user_id = ? AND platform_name = ? AND game = ? AND play_date = ? AND plays <= 0",
+                (uid, platform, game, target_date),
+            )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def reset_daily_limit(
         self, user_id: str, platform_name: Optional[str] = None, game: Optional[str] = None
     ) -> bool:
         today = _today()
+        raw_uid = str(user_id)
         conn = self._connect()
         try:
-            params: list = [str(user_id), today]
-            sql = "DELETE FROM daily_plays WHERE user_id = ? AND play_date = ?"
-            if platform_name:
-                sql += " AND platform_name = ?"
-                params.append(self._normalize_platform(platform_name))
+            resolved_uid = raw_uid
+            norm_platform = self._normalize_platform(platform_name) if platform_name else None
+            if norm_platform is None or norm_platform == OFFICIAL_PLATFORM_NAME:
+                bound_row = conn.execute(
+                    "SELECT qq_user_id FROM account_bindings "
+                    "WHERE official_platform = ? AND official_user_id = ?",
+                    (OFFICIAL_PLATFORM_NAME, raw_uid),
+                ).fetchone()
+                if bound_row and bound_row[0]:
+                    resolved_uid = str(bound_row[0])
+
+            params: list = []
+            if resolved_uid != raw_uid:
+                if norm_platform == OFFICIAL_PLATFORM_NAME:
+                    sql = (
+                        "DELETE FROM daily_plays WHERE play_date = ? AND ("
+                        "(user_id = ? AND platform_name = ?) OR "
+                        "(user_id = ? AND platform_name = ?)"
+                        ")"
+                    )
+                    params.extend(
+                        [today, raw_uid, OFFICIAL_PLATFORM_NAME, resolved_uid, DEFAULT_PLATFORM_NAME]
+                    )
+                else:
+                    sql = "DELETE FROM daily_plays WHERE play_date = ? AND user_id IN (?, ?)"
+                    params.extend([today, raw_uid, resolved_uid])
+                    if norm_platform:
+                        sql += " AND platform_name = ?"
+                        params.append(norm_platform)
+            else:
+                sql = "DELETE FROM daily_plays WHERE user_id = ? AND play_date = ?"
+                params.extend([raw_uid, today])
+                if norm_platform:
+                    sql += " AND platform_name = ?"
+                    params.append(norm_platform)
             if game:
                 sql += " AND game = ?"
                 params.append(game)

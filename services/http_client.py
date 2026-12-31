@@ -155,9 +155,11 @@ class HttpClient:
         total_timeout = max(5, int(timeout if timeout is not None else self.timeout))
         cf_403_retried = False
         last_error: Optional[BaseException] = None
+        attempt = 0
         async with self._get_semaphore():
             session = await self._get_session()
-            for attempt in range(1, attempts + 1):
+            while attempt < attempts:
+                attempt += 1
                 try:
                     async with session.get(
                         url,
@@ -172,6 +174,7 @@ class HttpClient:
                             return None
                         if response.status == 403 and not cf_403_retried and _is_cloudflare_headers(response.headers):
                             cf_403_retried = True
+                            attempt -= 1
                             last_error = RuntimeError("HTTP 403 (Cloudflare)")
                             await asyncio.sleep(0.8 + random.uniform(0, 0.4))
                             continue

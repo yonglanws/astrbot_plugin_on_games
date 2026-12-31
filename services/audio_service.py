@@ -66,6 +66,8 @@ class AudioService:
         self.ffprobe = _find_ffprobe()
         self._duration_cache: OrderedDict[tuple[str, int], float] = OrderedDict()
         self._duration_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen] = set()
+        self._procs_lock = threading.Lock()
         if PYDUB_AVAILABLE and AudioSegment is not None and self.ffmpeg:
             # 让 pydub 回退路径也能使用 imageio-ffmpeg 自带的二进制。
             try:
@@ -135,6 +137,8 @@ class AudioService:
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=30,
                 )
                 if result.returncode == 0 and result.stdout.strip():
@@ -148,6 +152,8 @@ class AudioService:
                     [self.ffmpeg, "-hide_banner", "-i", str(path)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=30,
                 )
                 match = re.search(
@@ -192,7 +198,7 @@ class AudioService:
         except OSError:
             pass
 
-    def _run_ffmpeg_sync(self, args: list[str], timeout: int = 120) -> bool:
+    def _run_ffmpeg_sync(self, args: list[str], timeout: int = 40) -> bool:
         if not self.ffmpeg:
             return False
         # ffmpeg 约定最后一个参数为输出文件，用于超时/失败时清理半成品。
@@ -204,7 +210,11 @@ class AudioService:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
+            with self._procs_lock:
+                self._active_procs.add(proc)
             try:
                 _, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -233,6 +243,27 @@ class AudioService:
             logger.warning(f"[OurNotes] ffmpeg 执行失败: {exc}")
             self._remove_partial_output(output_path)
             return False
+        finally:
+            if proc is not None:
+                with self._procs_lock:
+                    self._active_procs.discard(proc)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                wait_fn = getattr(proc, "wait", None)
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:  # noqa: BLE001
+                            pass
 
     def _pydub_clip_sync(
         self,
@@ -251,10 +282,11 @@ class AudioService:
             end_ms = min(len(audio), start_ms + int(source_duration * 1000))
             clip = audio[start_ms:end_ms]
             if speed != 1.0:
+                orig_rate = clip.frame_rate
                 clip = clip._spawn(
                     clip.raw_data,
-                    overrides={"frame_rate": int(clip.frame_rate * speed)},
-                )
+                    overrides={"frame_rate": int(orig_rate * speed)},
+                ).set_frame_rate(orig_rate)
             if reverse:
                 clip = clip.reverse()
             clip.export(str(output_path), format="mp3", bitrate="128k")
@@ -386,6 +418,15 @@ class AudioService:
             pass
 
     async def terminate(self) -> None:
+        with self._procs_lock:
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None

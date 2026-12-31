@@ -5,6 +5,7 @@ import asyncio
 import json
 import random
 import re
+import threading
 import time
 import unicodedata
 import weakref
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, ClassVar, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from astrbot.api import logger
 from PIL import Image
@@ -94,6 +95,7 @@ try:
     from .services.html_renderer import HtmlRenderer
     from .services.qq_buttons import (
         NativeKeyboardSender,
+        _strip_on_prefix,
         can_use_native_keyboard,
         menu_or_score_buttons,
         round_intro_buttons,
@@ -110,6 +112,7 @@ except ImportError:
     from services.html_renderer import HtmlRenderer  # type: ignore
     from services.qq_buttons import (  # type: ignore
         NativeKeyboardSender,
+        _strip_on_prefix,
         can_use_native_keyboard,
         menu_or_score_buttons,
         round_intro_buttons,
@@ -373,10 +376,10 @@ class OnGameInputFilter(_OnCustomFilterBase):  # type: ignore[misc]
             stripped = _strip_command_prefix(raw_text)
             if not stripped or len(stripped) > GameSessionFilter.MAX_ANSWER_LEN:
                 return False
-            if stripped in GameSessionFilter.CONTROL_WORDS:
-                return True
             if r.get("is_official") and not plugin._is_at_bot(event):
                 return False
+            if stripped in GameSessionFilter.CONTROL_WORDS:
+                return True
             game = r.get("game")
             if game == GAME_SONG:
                 n = len(r.get("options") or ())
@@ -549,10 +552,14 @@ class OnGamesPlugin(Star):  # type: ignore
             self.db.init_db()
             if self._stopping:
                 return
-            await self.master_data.start()
-            await asyncio.to_thread(self._rebuild_indexes)
+            # 先清理旧等待器并恢复运行态，再启动 master_data（其 start() 会同步触发 _rebuild_indexes 设置 _data_ready）。
             clear_stale_waiters(("on_games:",))
             self._restore_runtime_state()
+            await self.master_data.start()
+            if self._stopping:
+                return
+            if not self._data_ready and self.master_data.is_ready():
+                await asyncio.to_thread(self._rebuild_indexes)
 
             if (
                 not self._stopping
@@ -635,7 +642,8 @@ class OnGamesPlugin(Star):  # type: ignore
     async def terminate(self) -> None:
         logger.info("[OurNotes] 正在关闭插件…")
         self._stopping = True
-        self._save_runtime_state()
+        if self._runtime_restored:
+            self._save_runtime_state()
         if self._watchdog_event is not None:
             self._watchdog_event.set()
         tasks = [t for t in self._background_tasks if t is not asyncio.current_task()]
@@ -649,6 +657,7 @@ class OnGamesPlugin(Star):  # type: ignore
         self._watchdog_task = None
         self._rounds.clear()
         self._round_events.clear()
+        self._runtime_restored = False
         self.active_sessions.clear()
         self.session_locks.clear()
         self.game_sessions.clear()
@@ -1064,7 +1073,7 @@ class OnGamesPlugin(Star):  # type: ignore
             logger.warning(f"[OurNotes] 官机 Markdown 发送失败，降级纯文本: {exc}")
             plain = re.sub(
                 r'<qqbot-cmd-input[^>]*show="([^"]+)"[^>]*/>',
-                lambda m: f"[{m.group(1)}]",
+                lambda m: f"[{unquote(m.group(1))}]",
                 text,
             )
             await event.send(event.plain_result(plain))
@@ -1091,7 +1100,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 for name in (score_name, rank_name)
             )
         ]
-        entries = self._get_quick_entries()
+        entries = [_strip_on_prefix(e) for e in self._get_quick_entries()]
+        entries = [e for e in entries if e]
         if entries:
             lines.append("快捷入口：")
             lines.append(
@@ -1321,7 +1331,10 @@ class OnGamesPlugin(Star):  # type: ignore
                 if sent:
                     return
             await self._send_markdown_text(
-                event, self._append_official_buttons(intro_text, event)
+                event,
+                self._append_official_buttons(
+                    intro_text, event, include_answer=(options_count == 0)
+                ),
             )
         else:
             await event.send(event.plain_result(intro_text))
@@ -1374,6 +1387,15 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _send_reveal_image(
         self, event: AstrMessageEvent, round_data: Round
     ) -> None:
+        def _compress_and_close(img: Image.Image) -> Optional[str]:
+            try:
+                return self.images.compress_image(img, 900, 90, "answer")
+            finally:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+
         async def _do_send() -> None:
             image = None
             try:
@@ -1387,9 +1409,9 @@ class OnGamesPlugin(Star):  # type: ignore
                     )
                 if image is None:
                     return
-                compressed = await asyncio.to_thread(
-                    self.images.compress_image, image, 900, 90, "answer"
-                )
+                owned_image = image
+                image = None
+                compressed = await asyncio.to_thread(_compress_and_close, owned_image)
             finally:
                 if image is not None:
                     try:
@@ -1428,6 +1450,8 @@ class OnGamesPlugin(Star):  # type: ignore
         )
 
     def _save_runtime_state(self) -> None:
+        if not self._runtime_restored and not self._rounds:
+            return
         try:
             now = time.time()
             cooldown_keep = max(60, int(self.config.get("game_cooldown_seconds", 10) or 0) * 2)
@@ -1567,7 +1591,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 for sid, r in list(self._rounds.items()):
                     if r.get("first_correct_time") is not None:
                         bd = float(r.get("bonus_deadline_ts") or 0)
-                        if bd > 0 and now >= bd:
+                        if bd <= 0 or now >= bd:
                             due.append((sid, "bonus"))
                     else:
                         dd = float(r.get("deadline_ts") or 0)
@@ -1806,6 +1830,7 @@ class OnGamesPlugin(Star):  # type: ignore
                             r["bonus_deadline_ts"] = now + reward_valid_time
                             self._wake_watchdog()
                         else:
+                            r["bonus_deadline_ts"] = now
                             finalize_reason = "win"
                     elif reward_valid_time > 0 and now - float(r["first_correct_time"]) <= reward_valid_time:
                         score_to_add = score
@@ -1823,15 +1848,18 @@ class OnGamesPlugin(Star):  # type: ignore
                     finalize_reason = "max_attempts"
 
                 self._save_runtime_state()
-                await asyncio.to_thread(
-                    self.db.update_stats,
-                    user_id,
-                    user_name,
-                    platform,
-                    GAME_SONG,
-                    score_to_add,
-                    is_correct,
-                )
+                try:
+                    await asyncio.to_thread(
+                        self.db.update_stats,
+                        user_id,
+                        user_name,
+                        platform,
+                        GAME_SONG,
+                        score_to_add,
+                        is_correct,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[OurNotes] 更新猜歌战绩失败: {exc}")
                 if not is_correct and feedback_on and r.get("first_correct_time") is None and finalize_reason is None:
                     rem = max(0, guesses_per_user - user_counts[key])
                     rem_tip = f"还剩 {rem} 次" if rem > 0 else "次数用完了"
@@ -1863,6 +1891,7 @@ class OnGamesPlugin(Star):  # type: ignore
                 reward_valid_time = max(0, int(r.get("reward_valid_time", 0) or 0))
                 max_guess_attempts = int(r.get("max_guess_attempts", 0) or 0)
 
+                saved = False
                 if is_correct:
                     if r.get("first_correct_time") is None:
                         r["first_correct_time"] = now
@@ -1873,6 +1902,7 @@ class OnGamesPlugin(Star):  # type: ignore
                             r["bonus_deadline_ts"] = now + reward_valid_time
                             self._wake_watchdog()
                         else:
+                            r["bonus_deadline_ts"] = now
                             finalize_reason = "win"
                     elif reward_valid_time > 0 and now - float(r["first_correct_time"]) <= reward_valid_time:
                         correct_players[key] = {"name": user_name}
@@ -1890,13 +1920,6 @@ class OnGamesPlugin(Star):  # type: ignore
                         and r["total_guesses"] >= max_guess_attempts
                         and not correct_players
                     )
-                    if feedback_on and not hits_limit:
-                        msg = (
-                            f"不是「{answer_text}」"
-                            if game == GAME_CARD
-                            else f"不是《{answer_text}》"
-                        )
-                        await self._safe_send_plain(answer_event, msg)
                     recorded = r.setdefault("recorded_attempts", [])
                     if key not in recorded:
                         recorded.append(key)
@@ -1905,7 +1928,17 @@ class OnGamesPlugin(Star):  # type: ignore
                         )
                     if hits_limit:
                         finalize_reason = "max_attempts"
-                self._save_runtime_state()
+                    self._save_runtime_state()
+                    saved = True
+                    if feedback_on and not hits_limit:
+                        msg = (
+                            f"不是「{answer_text}」"
+                            if game == GAME_CARD
+                            else f"不是《{answer_text}》"
+                        )
+                        await self._safe_send_plain(answer_event, msg)
+                if not saved:
+                    self._save_runtime_state()
 
         result_text: Optional[str] = None
         if finalize_reason is not None:
@@ -2003,36 +2036,84 @@ class OnGamesPlugin(Star):  # type: ignore
         correct_num = options.index(song) + 1
 
         jacket_images: list[Optional[Image.Image]] = []
-        try:
-            jacket_images = list(
-                await asyncio.gather(
-                    *(self._load_jacket_image_bounded(opt) for opt in options)
+        close_lock = threading.Lock()
+        in_worker = False
+        should_close = False
+
+        def _close_images(imgs: list[Optional[Image.Image]]) -> None:
+            for im in imgs:
+                if im is not None:
+                    try:
+                        im.close()
+                    except Exception:
+                        pass
+
+        def _build_options_data_safe():
+            nonlocal in_worker
+            try:
+                return self.html_renderer.build_options_data(
+                    options,
+                    jacket_images,
+                    mode_label=effect_display if effect_display != "普通" else "",
                 )
-            )
-            opt_data = await asyncio.to_thread(
-                self.html_renderer.build_options_data,
-                options,
-                jacket_images,
-                mode_label=effect_display if effect_display != "普通" else "",
-            )
+            finally:
+                with close_lock:
+                    in_worker = False
+                    do_close = should_close
+                if do_close:
+                    _close_images(jacket_images)
+
+        def _create_options_image_safe():
+            nonlocal in_worker
+            try:
+                return self.images.create_options_image(
+                    options,
+                    jacket_images,
+                )
+            finally:
+                with close_lock:
+                    in_worker = False
+                    do_close = should_close
+                if do_close:
+                    _close_images(jacket_images)
+
+        jacket_tasks = [
+            asyncio.create_task(self._load_jacket_image_bounded(opt))
+            for opt in options
+        ]
+        try:
+            try:
+                jacket_images = list(await asyncio.gather(*jacket_tasks))
+            except BaseException:
+                for t in jacket_tasks:
+                    if not t.done():
+                        t.cancel()
+                results = await asyncio.gather(*jacket_tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, Image.Image):
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+                raise
+            with close_lock:
+                in_worker = True
+            opt_data = await asyncio.to_thread(_build_options_data_safe)
             options_image_path = await self._try_t2i(
                 "options_card.html",
                 opt_data,
                 umo=self._pick_session_var.get() or None,
             )
             if not options_image_path:
-                options_image_path = await asyncio.to_thread(
-                    self.images.create_options_image,
-                    options,
-                    jacket_images,
-                )
+                with close_lock:
+                    in_worker = True
+                options_image_path = await asyncio.to_thread(_create_options_image_safe)
         finally:
-            for image in jacket_images:
-                if image is not None:
-                    try:
-                        image.close()
-                    except Exception:
-                        pass
+            with close_lock:
+                should_close = True
+                do_close = not in_worker
+            if do_close:
+                _close_images(jacket_images)
 
         if not options_image_path:
             return None, "生成选项图失败，请稍后再试。"
@@ -2050,19 +2131,42 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _guess_song_impl(self, event: AstrMessageEvent, mode_key: str):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
+        play_reserved = False
+        reserved_play_date = ""
+        initiator_id = ""
+        initiator_platform = DEFAULT_PLATFORM_NAME
+        initiator_name = ""
         async with lock:
+            if self._stopping:
+                return
             ok, message = await self._check_start_conditions(event, GAME_SONG)
             if not ok:
                 if message:
                     yield event.plain_result(message)
                 return
+            initiator_id, initiator_platform = await self._get_account_identity(event)
+            initiator_name = event.get_sender_name() or initiator_id
+            if not bool(self.config.get("debug_mode", False)):
+                raw_limit = self.config.get("daily_play_limit", 10)
+                daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
+                per_game = bool(self.config.get("daily_limit_per_game", False))
+                allowed, reserved_play_date = await asyncio.to_thread(
+                    self.db.try_consume_daily_play,
+                    initiator_id,
+                    initiator_name,
+                    initiator_platform,
+                    GAME_SONG,
+                    daily_limit,
+                    per_game,
+                )
+                if not allowed:
+                    yield event.plain_result(f"今日次数已用完（上限 {daily_limit} 次）")
+                    return
+                play_reserved = True
             self.active_sessions.add(session_id)
 
         game_started = False
         try:
-            initiator_id, initiator_platform = await self._get_account_identity(event)
-            initiator_name = event.get_sender_name() or initiator_id
-
             _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
@@ -2077,6 +2181,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "音频加载失败，请稍后再试。")
+                return
+            if self._stopping:
                 return
             (
                 song,
@@ -2124,9 +2230,6 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
 
             game_started = True
-            await self._consume_daily_play(
-                event, GAME_SONG, initiator_id, initiator_name, initiator_platform
-            )
 
             if bool(self.config.get("debug_mode", False)):
                 yield event.plain_result(
@@ -2135,6 +2238,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self._send_reveal_image(event, round_data)
                 return
 
+            if self._stopping:
+                return
             now = time.time()
             state = {
                 "game": GAME_SONG,
@@ -2169,6 +2274,17 @@ class OnGamesPlugin(Star):  # type: ignore
             self._register_round(session_id, state, round_data, event=event)
             return
         finally:
+            if play_reserved and not game_started:
+                try:
+                    await asyncio.to_thread(
+                        self.db.refund_daily_play,
+                        initiator_id,
+                        initiator_platform,
+                        GAME_SONG,
+                        reserved_play_date,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[OurNotes] 退还猜歌每日次数失败: {exc}")
             if session_id not in self._rounds:
                 self.active_sessions.discard(session_id)
                 self.game_sessions.pop(session_id, None)
@@ -2194,28 +2310,31 @@ class OnGamesPlugin(Star):  # type: ignore
         if not picked:
             return None, "卡面加载失败，请稍后再试。"
         card, image = picked
-        processed: Optional[Image.Image] = None
-        try:
-            # 先缩放至 max_side=900 再做模糊/分块效果，避免 2K 原图大半径模糊拖慢线程池
-            if max(image.size) > 900:
-                await asyncio.to_thread(image.thumbnail, (900, 900))
-            effect_name, effect_display, difficulty = self.images.random_card_effect()
-            processed = await asyncio.to_thread(
-                self.images.apply_card_effects, image, [effect_name]
-            )
-            compressed = await asyncio.to_thread(
-                self.images.compress_image, processed, 900, 90, "question"
-            )
-        finally:
-            if processed is not None and processed is not image:
+
+        def _process_card_sync(img: Image.Image):
+            processed: Optional[Image.Image] = None
+            try:
+                # 先缩放至 max_side=900 再做模糊/分块效果，避免 2K 原图大半径模糊拖慢线程池
+                if max(img.size) > 900:
+                    img.thumbnail((900, 900))
+                effect_name, eff_display, diff = self.images.random_card_effect()
+                processed = self.images.apply_card_effects(img, [effect_name])
+                comp = self.images.compress_image(processed, 900, 90, "question")
+                return eff_display, diff, comp
+            finally:
+                if processed is not None and processed is not img:
+                    try:
+                        processed.close()
+                    except Exception:
+                        pass
                 try:
-                    processed.close()
+                    img.close()
                 except Exception:
                     pass
-            try:
-                image.close()
-            except Exception:
-                pass
+
+        effect_display, difficulty, compressed = await asyncio.to_thread(
+            _process_card_sync, image
+        )
 
         if not compressed:
             return None, "处理卡面图片失败，请稍后再试。"
@@ -2224,19 +2343,42 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _guess_card_impl(self, event: AstrMessageEvent):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
+        play_reserved = False
+        reserved_play_date = ""
+        initiator_id = ""
+        initiator_platform = DEFAULT_PLATFORM_NAME
+        initiator_name = ""
         async with lock:
+            if self._stopping:
+                return
             ok, message = await self._check_start_conditions(event, GAME_CARD)
             if not ok:
                 if message:
                     yield event.plain_result(message)
                 return
+            initiator_id, initiator_platform = await self._get_account_identity(event)
+            initiator_name = event.get_sender_name() or initiator_id
+            if not bool(self.config.get("debug_mode", False)):
+                raw_limit = self.config.get("daily_play_limit", 10)
+                daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
+                per_game = bool(self.config.get("daily_limit_per_game", False))
+                allowed, reserved_play_date = await asyncio.to_thread(
+                    self.db.try_consume_daily_play,
+                    initiator_id,
+                    initiator_name,
+                    initiator_platform,
+                    GAME_CARD,
+                    daily_limit,
+                    per_game,
+                )
+                if not allowed:
+                    yield event.plain_result(f"今日次数已用完（上限 {daily_limit} 次）")
+                    return
+                play_reserved = True
             self.active_sessions.add(session_id)
 
         game_started = False
         try:
-            initiator_id, initiator_platform = await self._get_account_identity(event)
-            initiator_name = event.get_sender_name() or initiator_id
-
             _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
@@ -2251,6 +2393,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "卡面加载失败，请稍后再试。")
+                return
+            if self._stopping:
                 return
             card, effect_display, difficulty, compressed = prepared
 
@@ -2293,9 +2437,6 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
 
             game_started = True
-            await self._consume_daily_play(
-                event, GAME_CARD, initiator_id, initiator_name, initiator_platform
-            )
 
             if bool(self.config.get("debug_mode", False)):
                 yield event.plain_result(
@@ -2304,6 +2445,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 await self._send_reveal_image(event, round_data)
                 return
 
+            if self._stopping:
+                return
             now = time.time()
             state = {
                 "game": GAME_CARD,
@@ -2333,6 +2476,17 @@ class OnGamesPlugin(Star):  # type: ignore
             self._register_round(session_id, state, round_data, event=event)
             return
         finally:
+            if play_reserved and not game_started:
+                try:
+                    await asyncio.to_thread(
+                        self.db.refund_daily_play,
+                        initiator_id,
+                        initiator_platform,
+                        GAME_CARD,
+                        reserved_play_date,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[OurNotes] 退还猜卡面每日次数失败: {exc}")
             if session_id not in self._rounds:
                 self.active_sessions.discard(session_id)
                 self.game_sessions.pop(session_id, None)
@@ -2358,27 +2512,30 @@ class OnGamesPlugin(Star):  # type: ignore
         if not picked:
             return None, "曲绘加载失败，请稍后再试。"
         song, image = picked
-        processed: Optional[Image.Image] = None
-        try:
-            if max(image.size) > 900:
-                await asyncio.to_thread(image.thumbnail, (900, 900))
-            effect_name, effect_display, _ = self.images.random_jacket_effect()
-            processed, actual_difficulty = await asyncio.to_thread(
-                self.images.apply_jacket_effect, image, effect_name
-            )
-            compressed = await asyncio.to_thread(
-                self.images.compress_image, processed, 900, 90, "question"
-            )
-        finally:
-            if processed is not None and processed is not image:
+
+        def _process_jacket_sync(img: Image.Image):
+            processed: Optional[Image.Image] = None
+            try:
+                if max(img.size) > 900:
+                    img.thumbnail((900, 900))
+                effect_name, eff_display, _ = self.images.random_jacket_effect()
+                processed, actual_diff = self.images.apply_jacket_effect(img, effect_name)
+                comp = self.images.compress_image(processed, 900, 90, "question")
+                return eff_display, actual_diff, comp
+            finally:
+                if processed is not None and processed is not img:
+                    try:
+                        processed.close()
+                    except Exception:
+                        pass
                 try:
-                    processed.close()
+                    img.close()
                 except Exception:
                     pass
-            try:
-                image.close()
-            except Exception:
-                pass
+
+        effect_display, actual_difficulty, compressed = await asyncio.to_thread(
+            _process_jacket_sync, image
+        )
 
         if not compressed:
             return None, "处理曲绘图片失败，请稍后再试。"
@@ -2387,19 +2544,42 @@ class OnGamesPlugin(Star):  # type: ignore
     async def _guess_jacket_impl(self, event: AstrMessageEvent):
         session_id = _normalized_session_id(event)
         lock = self._session_lock(session_id)
+        play_reserved = False
+        reserved_play_date = ""
+        initiator_id = ""
+        initiator_platform = DEFAULT_PLATFORM_NAME
+        initiator_name = ""
         async with lock:
+            if self._stopping:
+                return
             ok, message = await self._check_start_conditions(event, GAME_JACKET)
             if not ok:
                 if message:
                     yield event.plain_result(message)
                 return
+            initiator_id, initiator_platform = await self._get_account_identity(event)
+            initiator_name = event.get_sender_name() or initiator_id
+            if not bool(self.config.get("debug_mode", False)):
+                raw_limit = self.config.get("daily_play_limit", 10)
+                daily_limit = 10 if raw_limit is None or raw_limit == "" else int(raw_limit)
+                per_game = bool(self.config.get("daily_limit_per_game", False))
+                allowed, reserved_play_date = await asyncio.to_thread(
+                    self.db.try_consume_daily_play,
+                    initiator_id,
+                    initiator_name,
+                    initiator_platform,
+                    GAME_JACKET,
+                    daily_limit,
+                    per_game,
+                )
+                if not allowed:
+                    yield event.plain_result(f"今日次数已用完（上限 {daily_limit} 次）")
+                    return
+                play_reserved = True
             self.active_sessions.add(session_id)
 
         game_started = False
         try:
-            initiator_id, initiator_platform = await self._get_account_identity(event)
-            initiator_name = event.get_sender_name() or initiator_id
-
             _tok = self._pick_session_var.set(session_id)
             try:
                 prepared, err_msg = await asyncio.wait_for(
@@ -2414,6 +2594,8 @@ class OnGamesPlugin(Star):  # type: ignore
                 self._pick_session_var.reset(_tok)
             if prepared is None:
                 yield event.plain_result(err_msg or "曲绘加载失败，请稍后再试。")
+                return
+            if self._stopping:
                 return
             song, effect_display, actual_difficulty, compressed = prepared
 
@@ -2444,15 +2626,14 @@ class OnGamesPlugin(Star):  # type: ignore
                 return
 
             game_started = True
-            await self._consume_daily_play(
-                event, GAME_JACKET, initiator_id, initiator_name, initiator_platform
-            )
 
             if bool(self.config.get("debug_mode", False)):
                 yield event.plain_result(f"[调试模式] 正确答案：{song['title']}")
                 await self._send_reveal_image(event, round_data)
                 return
 
+            if self._stopping:
+                return
             now = time.time()
             state = {
                 "game": GAME_JACKET,
@@ -2482,6 +2663,17 @@ class OnGamesPlugin(Star):  # type: ignore
             self._register_round(session_id, state, round_data, event=event)
             return
         finally:
+            if play_reserved and not game_started:
+                try:
+                    await asyncio.to_thread(
+                        self.db.refund_daily_play,
+                        initiator_id,
+                        initiator_platform,
+                        GAME_JACKET,
+                        reserved_play_date,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[OurNotes] 退还猜曲绘每日次数失败: {exc}")
             if session_id not in self._rounds:
                 self.active_sessions.discard(session_id)
                 self.game_sessions.pop(session_id, None)
@@ -2854,12 +3046,24 @@ class OnGamesPlugin(Star):  # type: ignore
             return
 
         parts = _strip_command_prefix(event.message_str).split()
-        target_id = parts[1].strip() if len(parts) > 1 and parts[1].strip() else canonical_id
-        ok = await asyncio.to_thread(self.db.reset_daily_limit, target_id)
+        cmd_text = parts[0] if parts else ""
+        game: Optional[str] = None
+        if "猜歌" in cmd_text:
+            game = GAME_SONG
+        elif "猜卡" in cmd_text:
+            game = GAME_CARD
+        elif "猜曲绘" in cmd_text or "猜封面" in cmd_text:
+            game = GAME_JACKET
+        raw_target = parts[1].strip() if len(parts) > 1 and parts[1].strip() else canonical_id
+        target_id = await asyncio.to_thread(
+            self.db.resolve_user_id, OFFICIAL_PLATFORM_NAME, raw_target
+        )
+        ok = await asyncio.to_thread(self.db.reset_daily_limit, target_id, game=game)
+        scope_label = GAME_LABELS[game] if game else "游戏"
         if ok:
-            yield event.plain_result(f"已重置用户 {target_id} 的今日游戏次数。")
+            yield event.plain_result(f"已重置用户 {target_id} 的今日{scope_label}次数。")
         else:
-            yield event.plain_result(f"未找到用户 {target_id} 的今日游戏记录。")
+            yield event.plain_result(f"未找到用户 {target_id} 的今日{scope_label}记录。")
 
     @filter.command(
         "on刷新题库",

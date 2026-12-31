@@ -1270,7 +1270,8 @@ async def test_on_games_official_filter_and_bonus_watchdog_settlement(tmp_path: 
     assert flt.filter(_mk_off(char_name, "f1")) is True
     assert flt.filter(_mk_off(f"/答  {char_name}", "f2")) is True
     assert flt.filter(_mk_off(char_name, "f3", at_bot=False)) is False
-    assert flt.filter(_mk_off("退出本局", "f4", at_bot=False)) is True
+    assert flt.filter(_mk_off("退出本局", "f4", at_bot=False)) is False
+    assert flt.filter(_mk_off("退出本局", "f5", at_bot=True)) is True
 
     win_ev = _mk_off(f"/答  {char_name}", "on_win")
     try:
@@ -1293,4 +1294,459 @@ async def test_on_games_official_filter_and_bonus_watchdog_settlement(tmp_path: 
 
 def _normalize_test_key(s: str) -> str:
     return plugin_main._normalize_answer(s)
+
+
+# ---------------------------------------------------------------- Audit fix regressions
+
+
+@pytest.mark.asyncio
+async def test_watchdog_recovers_zero_bonus_deadline_and_song_db_error_still_finalizes(
+    tmp_path: Path, monkeypatch
+):
+    import time
+
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, reward_valid_time=0)
+    try:
+        sid = "aiocqhttp:GroupMessage:1201"
+        song = plugin.songs[0]
+        rd = plugin_main.Round(
+            game=plugin_main.GAME_SONG,
+            score=1,
+            song=song,
+            correct_answer_num=1,
+            options=plugin.songs[:12],
+            display_answer=song["title"],
+        )
+        plugin._register_round(
+            sid,
+            {
+                "game": plugin_main.GAME_SONG,
+                "session_id": sid,
+                "umo": sid,
+                "is_official": False,
+                "score": 1,
+                "effect_name": "普通",
+                "song": song,
+                "mode_key": "normal",
+                "game_type": "guess_song_normal",
+                "correct_answer_num": 1,
+                "options": [{"title": o["title"], "band_name": ""} for o in plugin.songs[:12]],
+                "display_answer": song["title"],
+                "reveal_key": "",
+                "reveal_fallback_key": "",
+                "initiator_id": "u_init",
+                "initiator_name": "发起",
+                "initiator_platform": "aiocqhttp",
+                "guesses_per_user": 2,
+                "max_guess_attempts": 10,
+                "reward_valid_time": 0,
+                "deadline_ts": time.time() + 30.0,
+                "first_correct_time": time.time(),
+                "bonus_deadline_ts": 0.0,  # legacy/corrupt zero bonus deadline
+                "user_guess_counts": {},
+                "user_tried_nums": {},
+                "correct_players": {"u1\taiocqhttp": {"name": "甲", "score": 1}},
+                "total_guesses": 1,
+                "any_genuine_attempt": True,
+            },
+            rd,
+        )
+        async def _noop_reveal(*_a, **_kw):
+            return None
+
+        monkeypatch.setattr(plugin, "_send_reveal_image", _noop_reveal)
+        plugin._wake_watchdog()
+        for _ in range(30):
+            if sid not in plugin._rounds:
+                break
+            await asyncio.sleep(0.05)
+        assert sid not in plugin._rounds, "watchdog must settle first_correct_time with bonus_deadline_ts == 0"
+
+        # GAME_SONG update_stats failure must NOT block _finalize_round
+        sid2 = "aiocqhttp:GroupMessage:1202"
+        plugin._register_round(
+            sid2,
+            {
+                "game": plugin_main.GAME_SONG,
+                "session_id": sid2,
+                "umo": sid2,
+                "is_official": False,
+                "score": 1,
+                "effect_name": "普通",
+                "song": song,
+                "mode_key": "normal",
+                "game_type": "guess_song_normal",
+                "correct_answer_num": 1,
+                "options": [{"title": o["title"], "band_name": ""} for o in plugin.songs[:12]],
+                "display_answer": song["title"],
+                "reveal_key": "",
+                "reveal_fallback_key": "",
+                "initiator_id": "u_init",
+                "initiator_name": "发起",
+                "initiator_platform": "aiocqhttp",
+                "guesses_per_user": 2,
+                "max_guess_attempts": 10,
+                "reward_valid_time": 0,
+                "deadline_ts": time.time() + 30.0,
+                "first_correct_time": None,
+                "bonus_deadline_ts": 0.0,
+                "user_guess_counts": {},
+                "user_tried_nums": {},
+                "correct_players": {},
+                "total_guesses": 0,
+                "any_genuine_attempt": False,
+            },
+            rd,
+        )
+
+        def _boom_stats(*_a, **_kw):
+            raise RuntimeError("sqlite busy")
+
+        monkeypatch.setattr(plugin.db, "update_stats", _boom_stats)
+        win_ev = _RichEvent("1", user_id="u_win", name="赢家", group="1202")
+        handled, settled = await plugin._handle_round_input(win_ev)
+        assert handled is True
+        assert sid2 not in plugin._rounds
+        assert settled and "赢家答对了" in settled
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_terminate_before_restore_preserves_runtime_snapshot(tmp_path: Path, monkeypatch):
+    import time
+
+    p = _make_minimal_plugin(tmp_path, monkeypatch)
+    # Prevent background _initialize from racing _runtime_restored in this unit test
+    if p._init_task is not None:
+        p._init_task.cancel()
+        try:
+            await p._init_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    p._runtime_restored = False
+    p._rounds.clear()
+    snap_path = p.runtime_store.path
+    original_doc = {
+        "version": 1,
+        "saved_at": time.time(),
+        "last_game_end_time": {"grp_keep": time.time()},
+        "recent_ids": {},
+        "rounds": {
+            "aiocqhttp:GroupMessage:keep": {
+                "game": "song",
+                "score": 1,
+                "display_answer": "迷星叫",
+            }
+        },
+    }
+    snap_path.write_text(json.dumps(original_doc, ensure_ascii=False), encoding="utf-8")
+
+    await p.terminate()
+    assert p._runtime_restored is False
+    loaded = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert "aiocqhttp:GroupMessage:keep" in loaded["rounds"]
+    assert "grp_keep" in loaded["last_game_end_time"]
+
+
+def test_is_blank_image_returns_true_on_corrupt_or_empty(tmp_path: Path):
+    from services.html_renderer import _is_blank_image
+
+    empty_file = tmp_path / "empty.png"
+    empty_file.write_bytes(b"")
+    assert _is_blank_image(empty_file) is True
+
+    corrupt_file = tmp_path / "corrupt.png"
+    corrupt_file.write_bytes(b"not a real image")
+    assert _is_blank_image(corrupt_file) is True
+
+    solid_file = tmp_path / "solid.png"
+    Image.new("RGBA", (20, 20), (255, 255, 255, 255)).save(solid_file)
+    assert _is_blank_image(solid_file) is True
+
+    rich_file = tmp_path / "rich.png"
+    im = Image.new("RGB", (20, 20), (0, 0, 0))
+    im.putpixel((10, 10), (255, 0, 0))
+    im.save(rich_file)
+    im.close()
+    assert _is_blank_image(rich_file) is False
+
+
+def test_try_consume_daily_play_is_atomic_and_refund_uses_play_date(tmp_path: Path):
+    from services.db_service import DatabaseService
+
+    db = DatabaseService(str(tmp_path / "atomic.db"))
+    db.init_db()
+
+    barrier = threading.Barrier(6)
+    results: list[tuple[bool, str]] = []
+    res_lock = threading.Lock()
+
+    def _worker():
+        barrier.wait()
+        ok, pdate = db.try_consume_daily_play("u_race", "玩家", "aiocqhttp", "song", 1, False)
+        with res_lock:
+            results.append((ok, pdate))
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    allowed = [r for r in results if r[0]]
+    denied = [r for r in results if not r[0]]
+    assert len(allowed) == 1
+    assert len(denied) == 5
+    play_date = allowed[0][1]
+    assert db.get_today_plays("u_race", "aiocqhttp", "song") == 1
+
+    # Refund with original play_date restores the slot
+    assert db.refund_daily_play("u_race", "aiocqhttp", "song", play_date) is True
+    assert db.get_today_plays("u_race", "aiocqhttp", "song") == 0
+    assert db.refund_daily_play("u_race", "aiocqhttp", "song", play_date) is False
+
+
+@pytest.mark.asyncio
+async def test_qq_buttons_rejection_timeout_seq_and_strip_on_prefix():
+    from services.qq_buttons import (
+        NativeKeyboardSender,
+        _is_permanent_rejection,
+        _strip_on_prefix,
+        round_settlement_buttons,
+    )
+
+    class _StatusCodeErr(Exception):
+        def __init__(self, msg: str, *, status: int = 0, code: int = 0):
+            super().__init__(msg)
+            self.status = status
+            self.code = code
+
+    assert _is_permanent_rejection(_StatusCodeErr("bad msg", status=400, code=40034128)) is False
+    assert _is_permanent_rejection(RuntimeError("error code 40034128")) is False
+    assert _is_permanent_rejection(RuntimeError("connected to port 400")) is False
+    assert _is_permanent_rejection(RuntimeError("HTTP 403 Forbidden")) is True
+    assert _is_permanent_rejection(_StatusCodeErr("timeout", status=400)) is False
+
+    # _strip_on_prefix preserves non-mapped on* commands and avoids leading double slash
+    assert _strip_on_prefix("on猜歌1") == "2倍速猜歌"
+    assert _strip_on_prefix("on猜歌2") == "倒放猜歌"
+    assert _strip_on_prefix("/猜歌") == "猜歌"
+    assert _strip_on_prefix("on分数") == "on分数"
+    assert _strip_on_prefix("on排行") == "on排行"
+    assert _strip_on_prefix("on帮助") == "on帮助"
+    rows = round_settlement_buttons("song", ["/猜歌", "on猜歌1", "on分数"])
+    assert [b.command for b in rows[1]] == ["/猜歌", "/2倍速猜歌", "/on分数"]
+
+    # _send_via_qqoffice must NOT fall through to text+kb on TimeoutError
+    qq_calls: list[dict] = []
+
+    class _SlowQQ:
+        async def send_rich(self, **kw):
+            qq_calls.append(kw)
+            raise asyncio.TimeoutError()
+
+    class _FakeQQOffice:
+        def for_event(self, _ev):
+            return _SlowQQ()
+
+        def md(self, content: str):
+            return content
+
+    sender = NativeKeyboardSender(timeout=1.0)
+    delivered = await sender._send_via_qqoffice(
+        _FakeQQOffice(),
+        object(),
+        "fallback",
+        "md",
+        {"content": {"rows": []}},
+        ("p1", "b1"),
+        md_blocked=False,
+        target="G1",
+        msg_id="m1",
+    )
+    assert delivered is False
+    assert len(qq_calls) == 1
+
+    # _send_via_botpy must use msg_seq > 10000
+    botpy_calls: list[dict] = []
+
+    class _FakeApi:
+        async def post_group_message(self, **kw):
+            botpy_calls.append(kw)
+            return {"id": "ok"}
+
+    class _FakeEv:
+        bot = SimpleNamespace(api=_FakeApi())
+
+    ok = await sender._send_via_botpy(
+        _FakeEv(),
+        "group",
+        "G1",
+        "hi",
+        "md",
+        {"content": {"rows": []}},
+        ("p1", "b1"),
+        md_blocked=False,
+        msg_id="m1",
+    )
+    assert ok is True
+    assert len(botpy_calls) == 1
+    assert botpy_calls[0]["msg_seq"] > 10000
+
+
+@pytest.mark.asyncio
+async def test_markdown_fallback_unquote_and_song_intro_omits_answer_button(
+    tmp_path: Path, monkeypatch
+):
+    plugin = _make_minimal_plugin(tmp_path, monkeypatch, native_buttons_enabled=False)
+    try:
+        class _FailMdEvent(_RichEvent):
+            async def send(self, result):
+                if getattr(result, "markdown", False):
+                    raise RuntimeError("no markdown permission")
+                self.sent.append(result)
+
+        ev = _FailMdEvent("on猜歌", group="501", platform="qq_official")
+        await plugin._send_intro(ev, "猜歌，30 秒", options_count=12)
+        assert ev.sent
+        plain_texts = [x[1] for x in ev.sent if isinstance(x, tuple) and x[0] == "plain"]
+        assert plain_texts, ev.sent
+        joined = "\n".join(plain_texts)
+        assert "[退出本局]" in joined
+        assert "点击回答" not in joined
+        assert "%E9%80%80" not in joined
+
+        # Card/jacket (options_count == 0) still includes 点击回答
+        ev_card = _FailMdEvent("on猜卡面", group="501", platform="qq_official")
+        await plugin._send_intro(ev_card, "猜卡面，30 秒", options_count=0, game="card")
+        joined_card = "\n".join(x[1] for x in ev_card.sent if isinstance(x, tuple) and x[0] == "plain")
+        assert "[点击回答]" in joined_card
+        assert "[退出本局]" in joined_card
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_misc_phase2_audit_fixes(tmp_path: Path, monkeypatch):
+    from binding_adapter import BindingAdapter
+    from services.html_renderer import HtmlRenderer
+    from services.http_client import HttpClient
+    from services.runtime_state import RuntimeStateStore, clear_stale_waiters
+
+    # 1) Ranking HTML template sort text + blacklisted 原名 leak suppression
+    tpl = (ROOT / "templates" / "ranking_card.html").read_text(encoding="utf-8")
+    assert "按总分 · 猜中数 · 作答次数排序" in tpl
+    assert "按总分 · 正确率" not in tpl
+    rk = HtmlRenderer.build_ranking_data(
+        [("u_bad", "敏感原名", "自定义名", 10, 5, 3, 0)],
+        "榜",
+        "猜歌",
+        display_name_resolver=lambda uid, pref: "[此用户已被BOT拉黑]" if uid == "u_bad" else str(pref),
+    )
+    assert "敏感原名" not in rk["rows"][0]["sub_id"]
+
+    # 2) RuntimeStateStore rejects bool version and namespaces match exact prefix
+    store = RuntimeStateStore(tmp_path / "rt.json")
+    store.path.write_text(json.dumps({"version": True, "rounds": {}}), encoding="utf-8")
+    assert store.load() == {}
+    import astrbot.core.utils.session_waiter as sw
+
+    orig_filters = getattr(sw, "FILTERS", None)
+    try:
+        other_flt = SimpleNamespace(SESSION_PREFIX="on_games_other")
+        own_flt = SimpleNamespace(SESSION_PREFIX="on_games")
+        own_ns_flt = SimpleNamespace(SESSION_PREFIX="on_games:group1")
+        sw.FILTERS = [other_flt, own_flt, own_ns_flt]
+        sw.USER_SESSIONS = {}
+        assert clear_stale_waiters(("on_games:",)) == 2
+        assert sw.FILTERS == [other_flt]
+    finally:
+        if orig_filters is None:
+            if hasattr(sw, "FILTERS"):
+                delattr(sw, "FILTERS")
+        else:
+            sw.FILTERS = orig_filters
+
+    # 3) HttpClient retries CF 403 even when retries=1
+    client = HttpClient(retries=1)
+    call_count = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict, body: bytes):
+            self.status = status
+            self.headers = headers
+            self._body = body
+            self.content = self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def iter_chunked(self, _n):
+            yield self._body
+
+    class _FakeSession:
+        closed = False
+
+        def get(self, *_a, **_kw):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return _FakeResp(403, {"Server": "cloudflare"}, b"blocked")
+            return _FakeResp(200, {}, b"ok-bytes")
+
+    client._session = _FakeSession()  # type: ignore[assignment]
+    with monkeypatch.context() as m:
+        m.setattr(asyncio, "sleep", lambda *_a, **_kw: _noop_coro())
+        assert await client.get_bytes("https://example.com/a.webp", retries=1) == b"ok-bytes"
+    assert call_count["n"] == 2
+
+    # 4) Corrupt cached image unlinked; generic OSError file NOT unlinked
+    assets = AssetService(tmp_path / "assets_t", {})
+    corrupt_img = assets.cache_path("Image/Jacket/bad/bad.webp")
+    corrupt_img.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_img.write_bytes(b"NOT_AN_IMAGE_DATA")
+    assert assets._open_cached_image_sync(corrupt_img) is None
+    assert not corrupt_img.exists()
+
+    oserr_img = assets.cache_path("Image/Jacket/oserr/oserr.webp")
+    oserr_img.parent.mkdir(parents=True, exist_ok=True)
+    oserr_img.write_bytes(b"keep-me")
+    monkeypatch.setattr(Image, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("temp io")))
+    assert assets._open_cached_image_sync(oserr_img) is None
+    assert oserr_img.exists()
+    await assets.close()
+
+    # 5) BindingAdapter unbind race returns skipped when binding disappeared
+    plugin = _make_minimal_plugin(tmp_path / "ba", monkeypatch, super_users=["12345678"])
+    try:
+        plugin.db.bind_official_account("qq_official", "OID_RACE", "12345678")
+        adapter = BindingAdapter(plugin)
+        orig_unbind = plugin.db.unbind_official_account
+
+        def _race_unbind(plat, oid):
+            orig_unbind(plat, oid)
+            return False
+
+        monkeypatch.setattr(plugin.db, "unbind_official_account", _race_unbind)
+        res = await adapter.unbind("qq_official", "OID_RACE")
+        assert res["status"] == "skipped"
+
+        # 6) reset_daily_limit resolves bound openid and honors game scope
+        plugin.db.bind_official_account("qq_official", "OID_RESET", "87654321")
+        plugin.db.update_user_play("87654321", "玩家", "aiocqhttp", "song")
+        plugin.db.update_user_play("87654321", "玩家", "aiocqhttp", "card")
+        ev_rst = _RichEvent("重置猜歌次数 OID_RESET", user_id="12345678")
+        out = [x[1] for x in [i async for i in plugin.reset_daily_limit(ev_rst)] if isinstance(x, tuple)]
+        assert any("已重置用户 87654321" in t for t in out), out
+        assert plugin.db.get_today_plays("87654321", "aiocqhttp", "song") == 0
+        assert plugin.db.get_today_plays("87654321", "aiocqhttp", "card") == 1
+    finally:
+        await plugin.terminate()
+
+
+async def _noop_coro():
+    return None
 

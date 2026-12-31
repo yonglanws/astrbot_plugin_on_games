@@ -357,9 +357,10 @@ class MasterDataService:
             if not remote_version:
                 if not force and self.is_ready():
                     logger.warning(
-                        "[OurNotes] 无法获取 master 版本号，继续使用本地题库。"
+                        "[OurNotes] 无法获取 master 版本号，继续使用本地题库（30 分钟后重试）。"
                     )
-                    self.meta["checked_at"] = now
+                    interval = self.update_interval_hours * 3600
+                    self.meta["checked_at"] = now - max(0.0, interval - 1800.0)
                     await asyncio.to_thread(self._save_meta)
                     return False
                 logger.warning(
@@ -772,6 +773,8 @@ class MasterDataService:
                 continue
             char_ids = [int(char_id)]
             names = [character_names.get(int(char_id), "")]
+            if not any(names):
+                continue
             cards.append(
                 {
                     "id": int(card_id),

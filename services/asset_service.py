@@ -274,13 +274,13 @@ class AssetService:
                 copy_img = image.copy()
             cls._touch_mtime_throttled(path, stat.st_mtime)
             return copy_img
-        except OSError:
-            return None
-        except Exception:  # noqa: BLE001
+        except (Image.UnidentifiedImageError, SyntaxError):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+            return None
+        except (OSError, MemoryError, Image.DecompressionBombError):
             return None
 
     async def fetch_image(self, key: str, timeout: int = 30) -> Optional[Image.Image]:
@@ -295,6 +295,9 @@ class AssetService:
             return None
         try:
             return await asyncio.to_thread(self._decode_image_sync, data)
+        except (MemoryError, Image.DecompressionBombError) as exc:
+            logger.warning(f"[OurNotes] 图片解码资源超限 {key}: {exc}")
+            return None
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[OurNotes] 图片解析失败 {key}: {exc}")
             # 损坏的缓存删除，下次重新下载

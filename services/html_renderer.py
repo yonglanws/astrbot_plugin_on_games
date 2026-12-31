@@ -64,14 +64,14 @@ def _get_render_lock() -> asyncio.Lock:
 
 
 def _is_blank_image(path: Path) -> bool:
-    """检测远端 t2i 在并发下偶发返回的纯白/纯色空图。"""
+    """检测远端 t2i 在并发下偶发返回的纯白/纯色空图或损坏文件。"""
     try:
         with Image.open(path) as im:
-            rgb = im.convert("RGB")
-            extrema = rgb.getextrema()
-            return all((hi - lo) <= 3 for lo, hi in extrema)
+            with im.convert("RGB") as rgb:
+                extrema = rgb.getextrema()
+        return all((hi - lo) <= 3 for lo, hi in extrema)
     except Exception:
-        return False
+        return True
 
 
 def escape_remote_jinja(html: str) -> str:
@@ -91,20 +91,42 @@ def image_to_data_uri(img: Optional[Image.Image], max_side: int = 160, quality: 
     if img is None:
         return ""
     work = img.copy()
+    owned: list[Image.Image] = [work]
     try:
         work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        rgb = work.convert("RGB")
-        try:
-            buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=quality)
-            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            return f"data:image/jpeg;base64,{b64}"
-        finally:
-            rgb.close()
+        target = work
+        if target.mode in ("RGBA", "LA", "P"):
+            if target.mode == "P":
+                conv = target.convert("RGBA")
+                owned.append(conv)
+                target = conv
+            bg = Image.new("RGB", target.size, (255, 255, 255))
+            owned.append(bg)
+            if target.mode in ("RGBA", "LA"):
+                alpha = target.getchannel("A")
+                try:
+                    bg.paste(target, mask=alpha)
+                finally:
+                    alpha.close()
+            else:
+                bg.paste(target)
+            target = bg
+        elif target.mode != "RGB":
+            conv = target.convert("RGB")
+            owned.append(conv)
+            target = conv
+        buf = io.BytesIO()
+        target.save(buf, format="JPEG", quality=quality)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
     except Exception:
         return ""
     finally:
-        work.close()
+        for item in reversed(owned):
+            try:
+                item.close()
+            except Exception:
+                pass
 
 
 class HtmlRenderer:
@@ -228,7 +250,12 @@ class HtmlRenderer:
                 else (preferred or "未知用户")
             )
             disp_uid = _mask_uid(uid)
-            if user_name and custom_name and display_name != user_name:
+            if (
+                user_name
+                and custom_name
+                and display_name != user_name
+                and display_name != "[此用户已被BOT拉黑]"
+            ):
                 sub_id = f"原名: {user_name} · ID: {disp_uid}"
             else:
                 sub_id = f"ID: {disp_uid}" if disp_uid else ""

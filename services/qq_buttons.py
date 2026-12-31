@@ -34,8 +34,13 @@ _MAX_PER_ROW = 5
 
 _QQ_MD_ESCAPE_CHARS = frozenset("\\*_~`>#|")
 _QQ_MD_REPLACEMENTS = str.maketrans({"[": "［", "]": "］"})
-_HTTP_ERR_RE = re.compile(r"(?<!\d)(?:400|403|304)(?!\d)")
-_MESSAGE_SCOPED_CODE_RE = re.compile(r"(?<!\d)(?:40054\d{3}|400340\d{2})(?!\d)")
+_HTTP_ERR_RE = re.compile(
+    r"(?:\bhttp(?:\s+(?:error|status))?[\s:=]+|\bstatus[\s:=]+|\bcode[\s:=]+)(?:400|403|304)(?!\d)"
+    r"|(?<!\d)(?:400|403|304)\s+(?:bad\s+request|forbidden|not\s+modified)\b",
+    re.IGNORECASE,
+)
+_MESSAGE_SCOPED_CODE_RE = re.compile(r"(?<!\d)(?:40054\d{3}|400340\d{2}|400341\d{2})(?!\d)")
+_TRANSIENT_HTTP_CODE_RE = re.compile(r"(?<!\d)(?:429|500|502|503|504)(?!\d)")
 
 
 def escape_qq_markdown(text: str) -> str:
@@ -231,18 +236,22 @@ def _safe_exc(exc: BaseException, *secrets: str) -> str:
 
 
 def _is_permanent_rejection(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    code = getattr(exc, "code", None)
+    code_str = str(code) if code is not None else ""
+    if _MESSAGE_SCOPED_CODE_RE.search(code_str) or _MESSAGE_SCOPED_CODE_RE.search(text):
+        return False
+    if _TRANSIENT_HTTP_CODE_RE.search(text) or any(
+        tok in text for tok in ("rate limit", "timeout", "timed out")
+    ):
+        return False
     status = (
         getattr(exc, "status", None)
         or getattr(exc, "http_status", None)
         or getattr(exc, "code_http", None)
     )
-    if isinstance(status, int) and status > 0:
+    if isinstance(status, int) and not isinstance(status, bool) and status > 0:
         return 400 <= status < 500 and status != 429
-    text = str(exc).lower()
-    if any(tok in text for tok in ("429", "rate limit", "timeout", "timed out", "500", "502", "503", "504")):
-        return False
-    if _MESSAGE_SCOPED_CODE_RE.search(text):
-        return False
     if _HTTP_ERR_RE.search(text):
         return True
     return any(
@@ -399,11 +408,13 @@ class NativeKeyboardSender:
                     bot_key[0],
                     _safe_exc(exc, target, msg_id),
                 )
+                if isinstance(exc, asyncio.TimeoutError):
+                    return False
                 if _is_permanent_rejection(exc):
                     self._mark_blocked(bot_key, "markdown")
                 elif "not supported" in str(exc).lower() or type(exc).__name__ == "QQOfficeNotSupported":
                     pass
-                elif not isinstance(exc, asyncio.TimeoutError):
+                else:
                     return False
 
         try:
@@ -454,7 +465,7 @@ class NativeKeyboardSender:
             logger.warning("[OurNotes] botpy 发送入口不可用 (scene=%s bot=%s)", scene, bot_key[0])
             return False
 
-        base_seq = random.randint(1, 9000)
+        base_seq = random.randint(10001, 65000)
         attempts: list[tuple[str, dict[str, Any]]] = []
         if not md_blocked and active_md:
             attempts.append(("md+kb", {"msg_type": 2, "markdown": {"content": active_md}}))
@@ -504,11 +515,25 @@ class NativeKeyboardSender:
 # ---------- OurNotes 按钮预设（官机按钮一律不带 on 前缀） ----------
 
 
+_ON_ENTRY_MAP: dict[str, str] = {
+    "on猜歌": "猜歌",
+    "on猜歌1": "2倍速猜歌",
+    "on猜歌 1": "2倍速猜歌",
+    "on猜歌2": "倒放猜歌",
+    "on猜歌 2": "倒放猜歌",
+    "on随机猜歌": "随机猜歌",
+    "on猜卡面": "猜卡面",
+    "on猜卡": "猜卡",
+    "on猜曲绘": "猜曲绘",
+    "on猜封面": "猜封面",
+    "on刷新题库": "刷新题库",
+    "on题库状态": "题库状态",
+}
+
+
 def _strip_on_prefix(cmd: str) -> str:
     s = str(cmd or "").strip().lstrip("/")
-    if s.lower().startswith("on") and len(s) > 2:
-        return s[2:].strip()
-    return s
+    return _ON_ENTRY_MAP.get(s.lower(), s)
 
 
 def round_intro_buttons(*, options_count: int = 0, game: str = "") -> ButtonRows:

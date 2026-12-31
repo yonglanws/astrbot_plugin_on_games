@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +55,7 @@ def clear_stale_waiters(prefixes: tuple[str, ...]) -> int:
             kept = []
             for flt in flt_list:
                 ns = str(getattr(flt, "SESSION_PREFIX", "") or getattr(flt, "_ns", "") or "")
-                if any(ns.startswith(p.rstrip(":")) for p in prefixes):
+                if any(ns == p.rstrip(":") or ns.startswith(p) for p in prefixes):
                     removed += 1
                 else:
                     kept.append(flt)
@@ -76,7 +78,13 @@ class RuntimeStateStore:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[OurNotes] 运行时状态快照损坏，已忽略: {exc}")
             return {}
-        if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+        ver = data.get("version") if isinstance(data, dict) else None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(ver, int)
+            or isinstance(ver, bool)
+            or ver != SCHEMA_VERSION
+        ):
             return {}
         return data
 
@@ -86,7 +94,9 @@ class RuntimeStateStore:
             "saved_at": time.time(),
             **payload,
         }
-        tmp = self.path.with_suffix(".json.tmp")
+        tmp = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")

@@ -905,8 +905,14 @@ class ImageService:
 
                     name_x = col_positions[1]
                     max_name_width = col_positions[2] - name_x - 20
+                    raw_display_name = display_name
+                    show_orig_name = (
+                        bool(user_name and custom_name)
+                        and raw_display_name != user_name
+                        and raw_display_name != "[此用户已被BOT拉黑]"
+                    )
                     display_name = self._truncate_to_width(
-                        draw, display_name, self.body_font, max_name_width
+                        draw, raw_display_name, self.body_font, max_name_width
                     )
                     self._draw_text_safe(
                         draw,
@@ -922,7 +928,7 @@ class ImageService:
                         if isinstance(user_id, str) and len(user_id) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in user_id)
                         else user_id
                     )
-                    if user_name and custom_name and display_name != user_name:
+                    if show_orig_name:
                         id_text = f"原名: {user_name} · ID: {disp_uid}"
                     else:
                         id_text = f"ID: {disp_uid}"
@@ -1022,8 +1028,14 @@ class ImageService:
                     converted = target.convert("RGBA")
                     owned.append(converted)
                     target = converted
-                mask = target.split()[-1] if target.mode in ("RGBA", "LA") else None
-                background.paste(target, mask=mask)
+                if target.mode in ("RGBA", "LA"):
+                    mask = target.getchannel("A")
+                    try:
+                        background.paste(target, mask=mask)
+                    finally:
+                        mask.close()
+                else:
+                    background.paste(target)
                 target = background
             elif target.mode != "RGB":
                 converted = target.convert("RGB")

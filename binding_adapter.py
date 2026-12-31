@@ -441,6 +441,12 @@ class BindingAdapter:
                         "stats_restored": False,
                     },
                 )
+            if not await self.has_binding(LOCAL_PLATFORM, openid):
+                return _result(
+                    "skipped",
+                    "当前官方机器人账号尚未绑定QQ号。",
+                    details={"binding_removed": False},
+                )
             return _result("failed", "解绑失败，请稍后重试。")
         except Exception as exc:  # noqa: BLE001 - 协议要求不抛出
             logger.error(
